@@ -5,17 +5,21 @@ import android.annotation.SuppressLint
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.preference.PreferenceManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -23,12 +27,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.alorwah.surveyor.engine.LatLngPoint
 import com.alorwah.surveyor.engine.SurveyMathEngine
+import com.alorwah.surveyor.io.KmzImporter
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import org.osmdroid.config.Configuration
 import org.osmdroid.events.MapEventsReceiver
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
@@ -43,7 +49,7 @@ class MainActivity : ComponentActivity() {
             applicationContext,
             PreferenceManager.getDefaultSharedPreferences(applicationContext)
         )
-        Configuration.getInstance().userAgentValue = packageName
+        Configuration.getInstance().userAgentValue = "Mozilla/5.0 (Android; SmartSurveyor)"
 
         setContent {
             MaterialTheme {
@@ -53,9 +59,28 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+// خادم صور الأقمار الصناعية عالي الدقة (يدعم التكبير العميق حتى Zoom 20)
+val GoogleHybridTileSource = object : OnlineTileSourceBase(
+    "GoogleHybrid",
+    0, 20, 256, ".jpg",
+    arrayOf(
+        "https://mt0.google.com/vt/lyrs=y&hl=ar&",
+        "https://mt1.google.com/vt/lyrs=y&hl=ar&",
+        "https://mt2.google.com/vt/lyrs=y&hl=ar&",
+        "https://mt3.google.com/vt/lyrs=y&hl=ar&"
+    )
+) {
+    override fun getTileURLString(pMapTileIndex: Long): String {
+        val x = MapTileIndex.getX(pMapTileIndex)
+        val y = MapTileIndex.getY(pMapTileIndex)
+        val z = MapTileIndex.getZoom(pMapTileIndex)
+        return "${baseUrl}x=$x&y=$y&z=$z"
+    }
+}
+
 val EsriSatelliteTileSource = object : OnlineTileSourceBase(
     "EsriWorldImagery",
-    0, 19, 256, ".jpg",
+    0, 18, 256, ".jpg",
     arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/")
 ) {
     override fun getTileURLString(pMapTileIndex: Long): String {
@@ -90,31 +115,89 @@ fun SurveyScreen() {
     val manualDiagonals = remember { mutableStateListOf<String>() }
     var reportText by remember { mutableStateOf("") }
     var correctedPts by remember { mutableStateOf<List<LatLngPoint>>(emptyList()) }
-    var useSatellite by remember { mutableStateOf(true) }
+    var mapMode by remember { mutableIntStateOf(0) } // 0: Google Hybrid, 1: Esri, 2: OSM
     var mapViewRef by remember { mutableStateOf<MapView?>(null) }
 
+    fun syncInputsWithPoints() {
+        while (manualSides.size < gpsPoints.size) manualSides.add("")
+        while (manualSides.size > gpsPoints.size) manualSides.removeAt(manualSides.size - 1)
+
+        val requiredDiags = (gpsPoints.size - 2).coerceAtLeast(0)
+        while (manualDiagonals.size < requiredDiags) manualDiagonals.add("")
+        while (manualDiagonals.size > requiredDiags) manualDiagonals.removeAt(manualDiagonals.size - 1)
+    }
+
+    fun addPoint(lat: Double, lng: Double) {
+        gpsPoints.add(LatLngPoint(lat, lng))
+        syncInputsWithPoints()
+        correctedPts = emptyList()
+    }
+
+    fun removePointAt(index: Int) {
+        if (index in gpsPoints.indices) {
+            gpsPoints.removeAt(index)
+            syncInputsWithPoints()
+            correctedPts = emptyList()
+            reportText = ""
+        }
+    }
+
+    // مستورد ملفات KMZ / KML
+    val kmzLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val imported = KmzImporter.importFromUri(context, uri)
+            if (imported.size >= 3) {
+                gpsPoints.clear()
+                gpsPoints.addAll(imported)
+                syncInputsWithPoints()
+                correctedPts = emptyList()
+                reportText = "تم استيراد ${imported.size} ركن من الملف بنجاح."
+
+                // توجيه الكاميرا لاحتواء المضلع المستورد بالكامل
+                mapViewRef?.let { mv ->
+                    val box = BoundingBox.fromGeoPoints(imported.map { GeoPoint(it.lat, it.lng) })
+                    mv.post { mv.zoomToBoundingBox(box, true, 80) }
+                }
+            } else {
+                Toast.makeText(context, "لم يتم العثور على مضلع صالح في الملف", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        Box(modifier = Modifier.weight(1.2f).fillMaxWidth()) {
+        // 1. نافذة الخريطة مع علامة تصويب دقيقة في المنتصف
+        Box(modifier = Modifier.weight(1.25f).fillMaxWidth()) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     MapView(ctx).apply {
-                        setTileSource(EsriSatelliteTileSource)
+                        setTileSource(GoogleHybridTileSource)
                         setMultiTouchControls(true)
-                        controller.setZoom(17.5)
+                        // منع اختفاء الصورة عند التكبير الزائد
+                        isTilesScaledToDpi = true
+                        maxZoomLevel = 22.0
+                        minZoomLevel = 4.0
+                        controller.setZoom(18.0)
                         controller.setCenter(GeoPoint(16.7205, 43.6870))
                         mapViewRef = this
                     }
                 },
                 update = { mapView ->
-                    mapView.setTileSource(if (useSatellite) EsriSatelliteTileSource else TileSourceFactory.MAPNIK)
+                    val targetSource = when (mapMode) {
+                        0 -> GoogleHybridTileSource
+                        1 -> EsriSatelliteTileSource
+                        else -> TileSourceFactory.MAPNIK
+                    }
+                    if (mapView.tileProvider.tileSource.name() != targetSource.name()) {
+                        mapView.setTileSource(targetSource)
+                    }
                     mapView.overlays.clear()
 
                     val eventsOverlay = MapEventsOverlay(object : MapEventsReceiver {
                         override fun singleTapConfirmedHelper(p: GeoPoint): Boolean {
-                            gpsPoints.add(LatLngPoint(p.latitude, p.longitude))
-                            manualSides.add("")
-                            if (gpsPoints.size >= 3) manualDiagonals.add("")
+                            addPoint(p.latitude, p.longitude)
                             return true
                         }
                         override fun longPressHelper(p: GeoPoint): Boolean = false
@@ -124,7 +207,7 @@ fun SurveyScreen() {
                     if (gpsPoints.size >= 3) {
                         val gpsPoly = Polygon().apply {
                             points = gpsPoints.map { GeoPoint(it.lat, it.lng) }
-                            fillPaint.color = AndroidColor.argb(65, 25, 118, 210)
+                            fillPaint.color = AndroidColor.argb(60, 25, 118, 210)
                             outlinePaint.color = AndroidColor.rgb(25, 118, 210)
                             outlinePaint.strokeWidth = 5f
                         }
@@ -141,11 +224,28 @@ fun SurveyScreen() {
                         mapView.overlays.add(corrPoly)
                     }
 
+                    // علامات الأركان (قابلة للسحب لتعديل المكان، والنقر للحذف)
                     gpsPoints.forEachIndexed { idx, pt ->
                         val marker = Marker(mapView).apply {
                             position = GeoPoint(pt.lat, pt.lng)
-                            title = "ركن ${idx + 1}"
+                            title = "ركن ${idx + 1} (اضغط للحذف أو اسحب للتعديل)"
                             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                            isDraggable = true
+                            setOnMarkerDragListener(object : Marker.OnMarkerDragListener {
+                                override fun onMarkerDrag(m: Marker?) {}
+                                override fun onMarkerDragStart(m: Marker?) {}
+                                override fun onMarkerDragEnd(m: Marker?) {
+                                    m?.position?.let { newPos ->
+                                        gpsPoints[idx] = LatLngPoint(newPos.latitude, newPos.longitude)
+                                        correctedPts = emptyList()
+                                    }
+                                }
+                            })
+                            setOnMarkerClickListener { _, _ ->
+                                removePointAt(idx)
+                                Toast.makeText(context, "تم حذف الركن ${idx + 1}", Toast.LENGTH_SHORT).show()
+                                true
+                            }
                         }
                         mapView.overlays.add(marker)
                     }
@@ -154,14 +254,60 @@ fun SurveyScreen() {
                 }
             )
 
-            Button(
-                onClick = { useSatellite = !useSatellite },
-                modifier = Modifier.padding(10.dp)
+            // علامة تصويب دقيقة في منتصف الشاشة (+)
+            Canvas(modifier = Modifier.align(Alignment.Center).size(36.dp)) {
+                val stroke = 2.5.dp.toPx()
+                drawLine(Color.Yellow, Offset(0f, size.height / 2), Offset(size.width, size.height / 2), stroke)
+                drawLine(Color.Yellow, Offset(size.width / 2, 0f), Offset(size.width / 2, size.height), stroke)
+                drawCircle(Color.Red, radius = 3.dp.toPx(), center = center)
+            }
+
+            // أزرار التحكم العلوية فوق الخريطة
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(if (useSatellite) "عرض خريطة الطرق" else "عرض القمر الصناعي")
+                Button(
+                    onClick = { mapMode = (mapMode + 1) % 3 },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        when (mapMode) {
+                            0 -> "قمر جوجل"
+                            1 -> "قمر Esri"
+                            else -> "طرق"
+                        }
+                    )
+                }
+
+                Button(
+                    onClick = { kmzLauncher.launch(arrayOf("*/*")) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00695C)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("استيراد KMZ/KML")
+                }
+            }
+
+            // زر تثبيت نقطة عند علامة التصويب الوسطى بدقة
+            Button(
+                onClick = {
+                    mapViewRef?.mapCenter?.let { c ->
+                        addPoint(c.latitude, c.longitude)
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(8.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD84315))
+            ) {
+                Text("+ تثبيت نقطة عند المركز (+)")
             }
         }
 
+        // 2. لوحة التحكم والتمتير اليدوي
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -171,16 +317,14 @@ fun SurveyScreen() {
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(
                         onClick = {
                             if (hasPermission) {
                                 fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
                                     .addOnSuccessListener { loc ->
                                         if (loc != null) {
-                                            gpsPoints.add(LatLngPoint(loc.latitude, loc.longitude))
-                                            manualSides.add("")
-                                            if (gpsPoints.size >= 3) manualDiagonals.add("")
+                                            addPoint(loc.latitude, loc.longitude)
                                             mapViewRef?.controller?.animateTo(GeoPoint(loc.latitude, loc.longitude))
                                         }
                                     }
@@ -188,18 +332,40 @@ fun SurveyScreen() {
                         },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("رصد ركن بـ GPS (${gpsPoints.size})")
+                        Text("رصد GPS (${gpsPoints.size})")
                     }
 
-                    OutlinedButton(onClick = {
-                        gpsPoints.clear()
-                        manualSides.clear()
-                        manualDiagonals.clear()
-                        correctedPts = emptyList()
-                        reportText = ""
-                    }) {
+                    // زر تراجع (حذف آخر نقطة فقط)
+                    OutlinedButton(
+                        onClick = { if (gpsPoints.isNotEmpty()) removePointAt(gpsPoints.size - 1) },
+                        enabled = gpsPoints.isNotEmpty()
+                    ) {
+                        Text("حذف آخر نقطة")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            gpsPoints.clear()
+                            manualSides.clear()
+                            manualDiagonals.clear()
+                            correctedPts = emptyList()
+                            reportText = ""
+                        },
+                        enabled = gpsPoints.isNotEmpty()
+                    ) {
                         Text("مسح الكل")
                     }
+                }
+            }
+
+            // شريط النقاط المسجلة مع زر حذف لكل نقطة بالاسم
+            if (gpsPoints.isNotEmpty()) {
+                item {
+                    Text(
+                        "الأركان المسجلة (${gpsPoints.size}) — انقر على العلامة في الخريطة لحذفها أو اسحبها لتعديل مكانها:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.DarkGray
+                    )
                 }
             }
 
@@ -238,11 +404,11 @@ fun SurveyScreen() {
                                 val rep = SurveyMathEngine.compareAndCorrect(gpsPoints, sides, diags)
                                 correctedPts = rep.correctedPolygon
                                 reportText = buildString {
-                                    appendLine("مساحة GPS: ${"%.2f".format(rep.gpsAreaSqM)} م²")
+                                    appendLine("مساحة الخريطة/GPS: ${"%.2f".format(rep.gpsAreaSqM)} م²")
                                     appendLine("المساحة اليدوية المعتمدة: ${"%.2f".format(rep.manualAreaSqM)} م²")
                                     appendLine("الفرق: ${"%.2f".format(rep.areaDiffSqM)} م² (${"%.1f".format(rep.errorPercentage)}%)")
                                     rep.sideComparisons.forEach { s ->
-                                        appendLine("ضلع ${s.sideIndex}: GPS=${"%.2f".format(s.gpsLengthM)}م | يدوي=${"%.2f".format(s.manualLengthM)}م (فرق ${"%.2f".format(s.diffM)}م)")
+                                        appendLine("ضلع ${s.sideIndex}: خريطة=${"%.2f".format(s.gpsLengthM)}م | يدوي=${"%.2f".format(s.manualLengthM)}م (فرق ${"%.2f".format(s.diffM)}م)")
                                     }
                                 }
                             } else {
