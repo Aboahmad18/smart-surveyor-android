@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -97,7 +98,6 @@ val EsriSatelliteTileSource = object : OnlineTileSourceBase(
     }
 }
 
-// رسم أيقونة نقطة دائرية صغيرة جداً ودقيقة بدلاً من الدبوس الكبير
 fun createTinyVertexDrawable(context: android.content.Context, isEditing: Boolean): BitmapDrawable {
     val sizePx = (14 * context.resources.displayMetrics.density).toInt().coerceAtLeast(16)
     val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
@@ -105,11 +105,9 @@ fun createTinyVertexDrawable(context: android.content.Context, isEditing: Boolea
     val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     val center = sizePx / 2f
 
-    // إطار أبيض رفيع للتباين فوق القمر الصناعي
     paint.color = AndroidColor.WHITE
     canvas.drawCircle(center, center, center, paint)
 
-    // قلب النقطة (برتقالي عند التحرير، أزرق سماوي عند القفل)
     paint.color = if (isEditing) AndroidColor.rgb(255, 87, 34) else AndroidColor.rgb(2, 136, 209)
     canvas.drawCircle(center, center, center * 0.65f, paint)
 
@@ -138,19 +136,16 @@ fun FullScreenSurveyApp() {
         )
     }
 
-    // حالة الشكل الهندسي
     val points = remember { mutableStateListOf<LatLngPoint>() }
     var shapeMode by remember { mutableStateOf(ShapeMode.POLYGON) }
     var isEditMode by remember { mutableStateOf(true) }
     var correctedPts by remember { mutableStateOf<List<LatLngPoint>>(emptyList()) }
 
-    // بيانات التمتير اليدوي
     val manualSides = remember { mutableStateListOf<String>() }
     val manualDiagonals = remember { mutableStateListOf<String>() }
     var reportText by remember { mutableStateOf("") }
     var approvedAreaSqM by remember { mutableDoubleStateOf(0.0) }
 
-    // بيانات التربة الخمسة والأنصبة
     val soilAreas = remember {
         mutableStateMapOf(
             SoilType.CLAY_1 to "",
@@ -177,7 +172,6 @@ fun FullScreenSurveyApp() {
     }
     var partitionReport by remember { mutableStateOf("") }
 
-    // النوافذ والحوارات المنبثقة
     var showCreateMenu by remember { mutableStateOf(false) }
     var showShapeActionDialog by remember { mutableStateOf(false) }
     var showManualSheet by remember { mutableStateOf(false) }
@@ -213,7 +207,7 @@ fun FullScreenSurveyApp() {
                 points.clear()
                 points.addAll(imported)
                 shapeMode = if (imported.size >= 3) ShapeMode.POLYGON else ShapeMode.LINE
-                isEditMode = false // مقفل افتراضياً بعد الاستيراد للحفاظ على دقة الحدود
+                isEditMode = false
                 syncInputs()
                 correctedPts = emptyList()
                 val local = SurveyMathEngine.toLocalMeters(imported)
@@ -230,14 +224,12 @@ fun FullScreenSurveyApp() {
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // 1. خريطة ملء الشاشة (100%)
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 MapView(ctx).apply {
                     setTileSource(GoogleHybridTileSource)
                     setMultiTouchControls(true)
-                    // إخفاء أزرار التكبير الافتراضية للمكتبة لنضع أزرارنا العمودية المخصصة في الركن السفلي الأيمن
                     zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
                     isTilesScaledToDpi = true
                     maxZoomLevel = 22.0
@@ -258,13 +250,11 @@ fun FullScreenSurveyApp() {
                 }
                 mapView.overlays.clear()
 
-                // النقر على الخريطة
                 val eventsOverlay = MapEventsOverlay(object : MapEventsReceiver {
                     override fun singleTapConfirmedHelper(p: GeoPoint): Boolean {
                         if (isEditMode) {
                             addPoint(p.latitude, p.longitude)
                         } else if (points.size >= 2) {
-                            // إذا كان الشكل مقفلاً، النقر يفتح قائمة خيارات الشكل
                             showShapeActionDialog = true
                         }
                         return true
@@ -276,7 +266,6 @@ fun FullScreenSurveyApp() {
                 })
                 mapView.overlays.add(eventsOverlay)
 
-                // رسم الشكل (مضلع أو خط مستقيم)
                 if (shapeMode == ShapeMode.POLYGON && points.size >= 3) {
                     val poly = Polygon().apply {
                         this.points = points.map { GeoPoint(it.lat, it.lng) }
@@ -302,7 +291,6 @@ fun FullScreenSurveyApp() {
                     mapView.overlays.add(line)
                 }
 
-                // رسم المضلع المصحح بالأخضر
                 if (correctedPts.size >= 3) {
                     val corrPoly = Polygon().apply {
                         this.points = correctedPts.map { GeoPoint(it.lat, it.lng) }
@@ -317,7 +305,6 @@ fun FullScreenSurveyApp() {
                     mapView.overlays.add(corrPoly)
                 }
 
-                // رسم النقاط الدائرية الدقيقة جداً
                 val tinyIcon = createTinyVertexDrawable(context, isEditMode)
                 points.forEachIndexed { idx, pt ->
                     val marker = Marker(mapView).apply {
@@ -353,7 +340,6 @@ fun FullScreenSurveyApp() {
             }
         )
 
-        // 2. علامة تصويب دقيقة في المنتصف (+)
         Canvas(modifier = Modifier.align(Alignment.Center).size(32.dp)) {
             val stroke = 2.dp.toPx()
             drawLine(Color.Yellow, Offset(0f, size.height / 2), Offset(size.width, size.height / 2), stroke)
@@ -361,7 +347,6 @@ fun FullScreenSurveyApp() {
             drawCircle(Color.Red, radius = 2.5.dp.toPx(), center = center)
         }
 
-        // 3. الشريط العلوي الخفيف (نوع الخريطة + المساحة الفورية + زر GPS)
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -384,7 +369,6 @@ fun FullScreenSurveyApp() {
                 )
             }
 
-            // شارة المساحة أو الطول الفوري
             if (points.size >= 2) {
                 val local = SurveyMathEngine.toLocalMeters(points)
                 val infoText = if (shapeMode == ShapeMode.POLYGON && points.size >= 3) {
@@ -429,7 +413,6 @@ fun FullScreenSurveyApp() {
             }
         }
 
-        // 4. الركن السفلي الأيسر: أيقونة (+) لإنشاء ملف جديد أو استيراد KMZ
         Box(
             modifier = Modifier
                 .align(Alignment.BottomStart)
@@ -481,7 +464,6 @@ fun FullScreenSurveyApp() {
             }
         }
 
-        // 5. المنتصف السفلي: زر تثبيت نقطة عند المركز + أيقونة منسدلة للتمتير اليدوي + أيقونة التربة والأنصبة
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -489,7 +471,6 @@ fun FullScreenSurveyApp() {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // أيقونة فتح نافذة التمتير اليدوي المنسدلة
             SmallFloatingActionButton(
                 onClick = { showManualSheet = true },
                 containerColor = Color(0xFF1565C0),
@@ -498,7 +479,6 @@ fun FullScreenSurveyApp() {
                 Text("📏", fontSize = 16.sp)
             }
 
-            // اللافتة الحمراء لتثبيت نقطة عند المركز (تظهر في وضع التحرير)
             if (isEditMode) {
                 Button(
                     onClick = {
@@ -520,7 +500,6 @@ fun FullScreenSurveyApp() {
                 }
             }
 
-            // أيقونة تقسيم التربة والأنصبة
             SmallFloatingActionButton(
                 onClick = { showSoilSheet = true },
                 containerColor = Color(0xFF2E7D32),
@@ -530,7 +509,6 @@ fun FullScreenSurveyApp() {
             }
         }
 
-        // 6. الركن السفلي الأيمن: زرا التكبير والتصغير بشكل عمودي أحدهما فوق الآخر
         Column(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -556,7 +534,6 @@ fun FullScreenSurveyApp() {
         }
     }
 
-    // حوار خيارات الشكل عند اللمس عليه
     if (showShapeActionDialog) {
         AlertDialog(
             onDismissRequest = { showShapeActionDialog = false },
@@ -644,7 +621,6 @@ fun FullScreenSurveyApp() {
         )
     }
 
-    // النافذة السفلية المنسدلة للتمتير اليدوي والمطابقة
     if (showManualSheet) {
         ModalBottomSheet(onDismissRequest = { showManualSheet = false }) {
             LazyColumn(
@@ -715,7 +691,6 @@ fun FullScreenSurveyApp() {
         }
     }
 
-    // النافذة السفلية المنسدلة لتقسيم أنواع التربة الخمسة وحساب الأنصبة
     if (showSoilSheet) {
         ModalBottomSheet(onDismissRequest = { showSoilSheet = false }) {
             LazyColumn(
@@ -732,7 +707,6 @@ fun FullScreenSurveyApp() {
                     Text("المساحة الكلية المرجعية: ${"%.2f".format(totalRef)} م²", color = Color(0xFF1B5E20))
                 }
 
-                // إدخال مساحة ووزن كل نوع من أنواع التربة الخمسة
                 items(SoilType.values().toList()) { soil ->
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -754,7 +728,7 @@ fun FullScreenSurveyApp() {
                 }
 
                 item {
-                    HorizontalDivider()
+                    Divider()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
