@@ -15,7 +15,6 @@ class GpsAverager {
     fun clear() = samples.clear()
 
     fun addSample(location: Location) {
-        // تجاهل القراءات الضعيفة جداً (> 15 متر)
         if (location.accuracy <= 15f) {
             samples.add(location)
         }
@@ -37,7 +36,6 @@ class GpsAverager {
             if (loc.accuracy < bestAccuracy) bestAccuracy = loc.accuracy
         }
 
-        // تحسن الدقة يتناسب عكسياً مع الجذر التربيعي لعدد العينات
         val improvedAcc = (bestAccuracy / kotlin.math.sqrt(samples.size.toDouble())).toFloat()
 
         return AveragedPoint(
