@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.alorwah.surveyor.engine.*
+import com.alorwah.surveyor.io.ImportedFeature
 import com.alorwah.surveyor.io.KmlExporter
 import com.alorwah.surveyor.io.KmzImporter
 import com.google.android.gms.location.LocationServices
@@ -136,6 +137,11 @@ fun FullScreenSurveyApp() {
         )
     }
 
+    // طبقة الأشكال المستوردة من المجلد بالكامل
+    val backgroundFeatures = remember { mutableStateListOf<ImportedFeature>() }
+    var activeFeatureName by remember { mutableStateOf("شكل جديد") }
+
+    // الشكل النشط حالياً للقياس والتحرير
     val points = remember { mutableStateListOf<LatLngPoint>() }
     var shapeMode by remember { mutableStateOf(ShapeMode.POLYGON) }
     var isEditMode by remember { mutableStateOf(true) }
@@ -188,6 +194,19 @@ fun FullScreenSurveyApp() {
         while (manualDiagonals.size > reqDiags) manualDiagonals.removeAt(manualDiagonals.size - 1)
     }
 
+    fun selectFeatureAsActive(feature: ImportedFeature) {
+        activeFeatureName = feature.name
+        points.clear()
+        points.addAll(feature.points)
+        shapeMode = if (feature.isPolygon) ShapeMode.POLYGON else ShapeMode.LINE
+        isEditMode = false
+        correctedPts = emptyList()
+        reportText = ""
+        syncInputs()
+        val local = SurveyMathEngine.toLocalMeters(feature.points)
+        approvedAreaSqM = if (feature.isPolygon) SurveyMathEngine.calculatePolygonArea(local) else 0.0
+    }
+
     fun addPoint(lat: Double, lng: Double) {
         if (!isEditMode) {
             Toast.makeText(context, "الشكل مقفل، المس الشكل واختر (تحرير) لإضافة نقاط", Toast.LENGTH_SHORT).show()
@@ -202,20 +221,33 @@ fun FullScreenSurveyApp() {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val imported = KmzImporter.importFromUri(context, uri)
-            if (imported.size >= 2) {
-                points.clear()
-                points.addAll(imported)
-                shapeMode = if (imported.size >= 3) ShapeMode.POLYGON else ShapeMode.LINE
-                isEditMode = false
-                syncInputs()
-                correctedPts = emptyList()
-                val local = SurveyMathEngine.toLocalMeters(imported)
-                approvedAreaSqM = SurveyMathEngine.calculatePolygonArea(local)
-                Toast.makeText(context, "تم استيراد ${imported.size} نقطة (مقفل - المسه للخيارات)", Toast.LENGTH_LONG).show()
+            val importedList = KmzImporter.importAllFromUri(context, uri)
+            if (importedList.isNotEmpty()) {
+                backgroundFeatures.clear()
+                backgroundFeatures.addAll(importedList)
+
+                // اختيار أكبر مضلع (أو أول شكل) ليكون الشكل النشط تلقائياً
+                val primary = importedList
+                    .filter { it.isPolygon }
+                    .maxByOrNull { SurveyMathEngine.calculatePolygonArea(SurveyMathEngine.toLocalMeters(it.points)) }
+                    ?: importedList.first()
+
+                selectFeatureAsActive(primary)
+
+                Toast.makeText(
+                    context,
+                    "تم استيراد ${importedList.size} شكل من المجلد بنجاح",
+                    Toast.LENGTH_LONG
+                ).show()
+
+                val allGeoPoints = importedList.flatMap { f -> f.points.map { GeoPoint(it.lat, it.lng) } }
                 mapViewRef?.let { mv ->
-                    val box = BoundingBox.fromGeoPoints(imported.map { GeoPoint(it.lat, it.lng) })
-                    mv.post { mv.zoomToBoundingBox(box, true, 90) }
+                    if (allGeoPoints.size >= 2) {
+                        val box = BoundingBox.fromGeoPoints(allGeoPoints)
+                        mv.post { mv.zoomToBoundingBox(box, true, 90) }
+                    } else if (allGeoPoints.size == 1) {
+                        mv.controller.animateTo(allGeoPoints.first())
+                    }
                 }
             } else {
                 Toast.makeText(context, "لم يتم العثور على إحداثيات صالحة في الملف", Toast.LENGTH_LONG).show()
@@ -266,12 +298,49 @@ fun FullScreenSurveyApp() {
                 })
                 mapView.overlays.add(eventsOverlay)
 
+                // 1. رسم جميع الأشكال المستوردة من المجلد في الخلفية (قابلة للنقر لتحديدها)
+                backgroundFeatures.forEach { feat ->
+                    if (feat.name == activeFeatureName && feat.points.size == points.size) return@forEach
+
+                    if (feat.isPolygon && feat.points.size >= 3) {
+                        val bgPoly = Polygon().apply {
+                            this.points = feat.points.map { GeoPoint(it.lat, it.lng) }
+                            fillPaint.color = AndroidColor.argb(35, 0, 150, 136)
+                            outlinePaint.color = AndroidColor.rgb(0, 150, 136)
+                            outlinePaint.strokeWidth = 3f
+                            setOnClickListener { _, _, _ ->
+                                if (!isEditMode) {
+                                    selectFeatureAsActive(feat)
+                                    Toast.makeText(context, "تم تحديد: ${feat.name}", Toast.LENGTH_SHORT).show()
+                                }
+                                true
+                            }
+                        }
+                        mapView.overlays.add(bgPoly)
+                    } else if (feat.points.size >= 2) {
+                        val bgLine = Polyline().apply {
+                            setPoints(feat.points.map { GeoPoint(it.lat, it.lng) })
+                            outlinePaint.color = AndroidColor.rgb(255, 152, 0)
+                            outlinePaint.strokeWidth = 3.5f
+                            setOnClickListener { _, _, _ ->
+                                if (!isEditMode) {
+                                    selectFeatureAsActive(feat)
+                                    Toast.makeText(context, "تم تحديد: ${feat.name}", Toast.LENGTH_SHORT).show()
+                                }
+                                true
+                            }
+                        }
+                        mapView.overlays.add(bgLine)
+                    }
+                }
+
+                // 2. رسم الشكل النشط حالياً
                 if (shapeMode == ShapeMode.POLYGON && points.size >= 3) {
                     val poly = Polygon().apply {
                         this.points = points.map { GeoPoint(it.lat, it.lng) }
-                        fillPaint.color = AndroidColor.argb(55, 25, 118, 210)
+                        fillPaint.color = AndroidColor.argb(60, 25, 118, 210)
                         outlinePaint.color = AndroidColor.rgb(25, 118, 210)
-                        outlinePaint.strokeWidth = 4f
+                        outlinePaint.strokeWidth = 4.5f
                         setOnClickListener { _, _, _ ->
                             showShapeActionDialog = true
                             true
@@ -281,7 +350,7 @@ fun FullScreenSurveyApp() {
                 } else if (points.size >= 2) {
                     val line = Polyline().apply {
                         setPoints(points.map { GeoPoint(it.lat, it.lng) })
-                        outlinePaint.color = AndroidColor.rgb(255, 193, 7)
+                        outlinePaint.color = AndroidColor.rgb(255, 235, 59)
                         outlinePaint.strokeWidth = 5f
                         setOnClickListener { _, _, _ ->
                             showShapeActionDialog = true
@@ -291,6 +360,7 @@ fun FullScreenSurveyApp() {
                     mapView.overlays.add(line)
                 }
 
+                // 3. رسم المضلع المصحح بالأخضر
                 if (correctedPts.size >= 3) {
                     val corrPoly = Polygon().apply {
                         this.points = correctedPts.map { GeoPoint(it.lat, it.lng) }
@@ -305,6 +375,7 @@ fun FullScreenSurveyApp() {
                     mapView.overlays.add(corrPoly)
                 }
 
+                // 4. رسم نقاط الشكل النشط
                 val tinyIcon = createTinyVertexDrawable(context, isEditMode)
                 points.forEachIndexed { idx, pt ->
                     val marker = Marker(mapView).apply {
@@ -373,13 +444,13 @@ fun FullScreenSurveyApp() {
                 val local = SurveyMathEngine.toLocalMeters(points)
                 val infoText = if (shapeMode == ShapeMode.POLYGON && points.size >= 3) {
                     val area = if (approvedAreaSqM > 0) approvedAreaSqM else SurveyMathEngine.calculatePolygonArea(local)
-                    "المساحة: ${"%.1f".format(area)} م²"
+                    "$activeFeatureName: ${"%.1f".format(area)} م²"
                 } else {
                     var dist = 0.0
                     for (i in 0 until local.size - 1) {
                         dist += hypot(local[i + 1].x - local[i].x, local[i + 1].y - local[i].y)
                     }
-                    "الطول: ${"%.2f".format(dist)} م"
+                    "$activeFeatureName: ${"%.2f".format(dist)} م"
                 }
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -389,7 +460,7 @@ fun FullScreenSurveyApp() {
                         text = infoText,
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
@@ -436,6 +507,7 @@ fun FullScreenSurveyApp() {
                         points.clear()
                         correctedPts = emptyList()
                         approvedAreaSqM = 0.0
+                        activeFeatureName = "مضلع جديد"
                         shapeMode = ShapeMode.POLYGON
                         isEditMode = true
                         syncInputs()
@@ -448,6 +520,7 @@ fun FullScreenSurveyApp() {
                         points.clear()
                         correctedPts = emptyList()
                         approvedAreaSqM = 0.0
+                        activeFeatureName = "خط قياس"
                         shapeMode = ShapeMode.LINE
                         isEditMode = true
                         syncInputs()
@@ -537,7 +610,7 @@ fun FullScreenSurveyApp() {
     if (showShapeActionDialog) {
         AlertDialog(
             onDismissRequest = { showShapeActionDialog = false },
-            title = { Text("خيارات الشكل المحدد") },
+            title = { Text("خيارات: $activeFeatureName") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
@@ -589,7 +662,7 @@ fun FullScreenSurveyApp() {
                             val exportPts = if (correctedPts.size >= 3) correctedPts else points.toList()
                             KmlExporter.exportAndShareKml(
                                 context = context,
-                                title = "مساحة_أرض",
+                                title = activeFeatureName,
                                 points = exportPts,
                                 isPolygon = (shapeMode == ShapeMode.POLYGON),
                                 description = reportText.ifEmpty { "تم التصدير من تطبيق المساح الذكي" }
@@ -603,6 +676,7 @@ fun FullScreenSurveyApp() {
                     TextButton(
                         onClick = {
                             points.clear()
+                            backgroundFeatures.clear()
                             correctedPts = emptyList()
                             approvedAreaSqM = 0.0
                             reportText = ""
@@ -611,7 +685,7 @@ fun FullScreenSurveyApp() {
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("حذف الشكل بالكامل", color = Color.Red)
+                        Text("مسح الخريطة بالكامل", color = Color.Red)
                     }
                 }
             },
@@ -630,10 +704,10 @@ fun FullScreenSurveyApp() {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {
-                    Text("التمتير اليدوي ومطابقة المضلع", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text("التمتير اليدوي ومطابقة: $activeFeatureName", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                 }
                 if (points.size < 3) {
-                    item { Text("يرجى تحديد 3 أركان على الأقل على الخريطة أو استيراد ملف KMZ أولاً.") }
+                    item { Text("يرجى تحديد 3 أركان على الأقل على الخريطة أو استيراد مضلع أولاً.") }
                 } else {
                     itemsIndexed(points) { index, _ ->
                         val next = (index + 1) % points.size
