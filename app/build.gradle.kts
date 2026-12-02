@@ -37,10 +37,11 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
 
-    // خرائط جوجل وخدمات GPS
-    implementation("com.google.android.gms:play-services-maps:18.2.0")
+    // خرائط مجانية تدعم الأقمار الصناعية والعمل بدون إنترنت (بدون API Key)
+    implementation("org.osmdroid:osmdroid-android:6.1.18")
+
+    // خدمات الـ GPS عالية الدقة
     implementation("com.google.android.gms:play-services-location:21.1.0")
-    implementation("com.google.maps.android:maps-compose:4.3.3")
 
     // محرك الجبر الهندسي للمضلعات
     implementation("org.locationtech.jts:jts-core:1.19.0")
