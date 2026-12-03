@@ -412,7 +412,8 @@ fun FullScreenSurveyApp() {
                 Toast.makeText(context, toastMsg, Toast.LENGTH_LONG).show()
 
                 val allGeoPoints = importedList.flatMap { f -> f.points.map { GeoPoint(it.lat, it.lng) } }
-                mapViewRef?.let { mv ->
+                val mv = mapViewRef
+                if (mv != null) {
                     if (allGeoPoints.size >= 2) {
                         val box = BoundingBox.fromGeoPoints(allGeoPoints)
                         mv.post { mv.zoomToBoundingBox(box, true, 90) }
