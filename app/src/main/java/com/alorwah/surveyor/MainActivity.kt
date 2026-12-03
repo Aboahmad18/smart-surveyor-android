@@ -128,6 +128,7 @@ private fun redrawMapOverlays(
     shapeMode: ShapeMode,
     isEditMode: Boolean,
     correctedPts: List<LatLngPoint>,
+    visualSlices: List<VisualPartnerSlice>,
     onAddPoint: (Double, Double) -> Unit,
     onSelectFeature: (ImportedFeature) -> Unit,
     onOpenShapeDialog: () -> Unit,
@@ -163,6 +164,7 @@ private fun redrawMapOverlays(
     })
     mapView.overlays.add(eventsOverlay)
 
+    // 1. رسم المضلعات والخطوط المستوردة في الخلفية
     for (feat in backgroundFeatures) {
         val isSameAsActive = (feat.name == activeFeatureName && feat.points.size == activePoints.size)
         if (!isSameAsActive) {
@@ -195,10 +197,11 @@ private fun redrawMapOverlays(
         }
     }
 
+    // 2. رسم الشكل النشط حالياً
     if (shapeMode == ShapeMode.POLYGON && activePoints.size >= 3) {
         val poly = Polygon()
         poly.points = activePoints.map { GeoPoint(it.lat, it.lng) }
-        poly.fillPaint.color = AndroidColor.argb(55, 25, 118, 210)
+        poly.fillPaint.color = if (visualSlices.isEmpty()) AndroidColor.argb(55, 25, 118, 210) else AndroidColor.argb(15, 25, 118, 210)
         poly.outlinePaint.color = AndroidColor.rgb(25, 118, 210)
         poly.outlinePaint.strokeWidth = 4.5f
         poly.setOnClickListener { _, _, _ ->
@@ -214,6 +217,27 @@ private fun redrawMapOverlays(
         mapView.overlays.add(line)
     }
 
+    // 3. رسم شرائح القسمة المقترحة لكل شريك بالألوان والحدود
+    for (slice in visualSlices) {
+        if (slice.polygonPoints.size >= 3) {
+            val slicePoly = Polygon()
+            slicePoly.points = slice.polygonPoints.map { GeoPoint(it.lat, it.lng) }
+            slicePoly.fillPaint.color = slice.fillArgb
+            slicePoly.outlinePaint.color = slice.strokeRgb
+            slicePoly.outlinePaint.strokeWidth = 5.5f
+            slicePoly.setOnClickListener { _, _, _ ->
+                Toast.makeText(
+                    context,
+                    "${slice.partnerName} (${"%.1f".format(slice.sharePercentage)}%): المساحة الفعلية ${"%.1f".format(slice.actualAreaSqM)} م²",
+                    Toast.LENGTH_LONG
+                ).show()
+                true
+            }
+            mapView.overlays.add(slicePoly)
+        }
+    }
+
+    // 4. رسم المضلع المصحح بالأخضر
     if (correctedPts.size >= 3) {
         val corrPoly = Polygon()
         corrPoly.points = correctedPts.map { GeoPoint(it.lat, it.lng) }
@@ -227,6 +251,7 @@ private fun redrawMapOverlays(
         mapView.overlays.add(corrPoly)
     }
 
+    // 5. رسم نقاط الشكل النشط
     val tinyIcon = createTinyVertexDrawable(context, isEditMode)
     for (idx in activePoints.indices) {
         val pt = activePoints[idx]
@@ -286,6 +311,8 @@ fun FullScreenSurveyApp() {
     var shapeMode by remember { mutableStateOf(ShapeMode.POLYGON) }
     var isEditMode by remember { mutableStateOf(true) }
     var correctedPts by remember { mutableStateOf<List<LatLngPoint>>(emptyList()) }
+    var visualSlices by remember { mutableStateOf<List<VisualPartnerSlice>>(emptyList()) }
+    var partitionDirection by remember { mutableStateOf(PartitionDirection.NORTH_TO_SOUTH) }
 
     val manualSides = remember { mutableStateListOf<String>() }
     val manualDiagonals = remember { mutableStateListOf<String>() }
@@ -370,6 +397,7 @@ fun FullScreenSurveyApp() {
         shapeMode = if (feature.isPolygon) ShapeMode.POLYGON else ShapeMode.LINE
         isEditMode = false
         correctedPts = emptyList()
+        visualSlices = emptyList()
         reportText = ""
         syncInputs()
         val local = SurveyMathEngine.toLocalMeters(feature.points)
@@ -384,6 +412,7 @@ fun FullScreenSurveyApp() {
         activePoints.add(LatLngPoint(lat, lng))
         syncInputs()
         correctedPts = emptyList()
+        visualSlices = emptyList()
     }
 
     val kmzLauncher = rememberLauncherForActivityResult(
@@ -454,6 +483,7 @@ fun FullScreenSurveyApp() {
                     shapeMode = shapeMode,
                     isEditMode = isEditMode,
                     correctedPts = correctedPts,
+                    visualSlices = visualSlices,
                     onAddPoint = { lat, lng -> addPoint(lat, lng) },
                     onSelectFeature = { feat -> selectFeatureAsActive(feat) },
                     onOpenShapeDialog = { showShapeActionDialog = true },
@@ -465,6 +495,7 @@ fun FullScreenSurveyApp() {
                     onDragPointEnd = { idx, lat, lng ->
                         activePoints[idx] = LatLngPoint(lat, lng)
                         correctedPts = emptyList()
+                        visualSlices = emptyList()
                     }
                 )
             }
@@ -566,6 +597,7 @@ fun FullScreenSurveyApp() {
                     onClick = {
                         activePoints.clear()
                         correctedPts = emptyList()
+                        visualSlices = emptyList()
                         approvedAreaSqM = 0.0
                         activeFeatureName = "مضلع جديد"
                         shapeMode = ShapeMode.POLYGON
@@ -579,6 +611,7 @@ fun FullScreenSurveyApp() {
                     onClick = {
                         activePoints.clear()
                         correctedPts = emptyList()
+                        visualSlices = emptyList()
                         approvedAreaSqM = 0.0
                         activeFeatureName = "خط قياس"
                         shapeMode = ShapeMode.LINE
@@ -700,7 +733,8 @@ fun FullScreenSurveyApp() {
                         onClick = {
                             selectFeatureAsActive(feat)
                             showFeaturesListSheet = false
-                            mapViewRef?.let { mv ->
+                            val mv = mapViewRef
+                            if (mv != null) {
                                 val box = BoundingBox.fromGeoPoints(feat.points.map { GeoPoint(it.lat, it.lng) })
                                 mv.post { mv.zoomToBoundingBox(box, true, 90) }
                             }
@@ -761,7 +795,19 @@ fun FullScreenSurveyApp() {
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("تقسيم التربة وحساب الأنصبة")
+                        Text("تقسيم التربة ورسم حدود الأنصبة")
+                    }
+
+                    if (visualSlices.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = {
+                                visualSlices = emptyList()
+                                showShapeActionDialog = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("إخفاء خطوط القسمة من الخريطة")
+                        }
                     }
 
                     OutlinedButton(
@@ -786,6 +832,7 @@ fun FullScreenSurveyApp() {
                             activePoints.clear()
                             backgroundFeatures.clear()
                             correctedPts = emptyList()
+                            visualSlices = emptyList()
                             approvedAreaSqM = 0.0
                             reportText = ""
                             detectedSoilSummaryMsg = ""
@@ -886,7 +933,7 @@ fun FullScreenSurveyApp() {
                     val totalRef = if (approvedAreaSqM > 0) approvedAreaSqM
                     else if (activePoints.size >= 3) SurveyMathEngine.calculatePolygonArea(SurveyMathEngine.toLocalMeters(activePoints))
                     else 0.0
-                    Text("تصنيف التربة الخمسة وقسمة الأنصبة", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text("تصنيف التربة الخمسة والقسمة البصرية", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                     Text("المساحة الكلية المرجعية: ${"%.2f".format(totalRef)} م²", color = Color(0xFF1B5E20))
 
                     if (detectedSoilSummaryMsg.isNotEmpty()) {
@@ -969,6 +1016,28 @@ fun FullScreenSurveyApp() {
                 }
 
                 item {
+                    Divider()
+                    Text("اتجاه رسم خطوط القسمة على الخريطة:", fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = (partitionDirection == PartitionDirection.NORTH_TO_SOUTH),
+                            onClick = { partitionDirection = PartitionDirection.NORTH_TO_SOUTH },
+                            label = { Text("شمال ← جنوب", fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = (partitionDirection == PartitionDirection.EAST_TO_WEST),
+                            onClick = { partitionDirection = PartitionDirection.EAST_TO_WEST },
+                            label = { Text("شرق ← غرب", fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                item {
                     Button(
                         onClick = {
                             val zones = SoilType.values().mapIndexedNotNull { idx, soil ->
@@ -986,19 +1055,51 @@ fun FullScreenSurveyApp() {
                             val totalEnteredSoil = zones.sumOf { it.areaSqM }
                             val allocations = SoilAndPartitionEngine.calculatePartitions(zones, wMap, pList)
 
+                            // تجهيز مضلعات التربة الفرعية لحساب التوزيع البصري الموزون
+                            val soilPolys = backgroundFeatures.mapNotNull { feat ->
+                                val sType = if (feat.isPolygon && feat.points.size >= 3) {
+                                    SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)
+                                } else {
+                                    null
+                                }
+                                if (sType != null) SoilPolygonFeature(sType, feat.points) else null
+                            }
+
+                            val boundaryToSlice = if (correctedPts.size >= 3) correctedPts else activePoints.toList()
+                            val slices = if (boundaryToSlice.size >= 3 && pList.isNotEmpty()) {
+                                SoilAndPartitionEngine.generateVisualSlices(
+                                    outerBoundary = boundaryToSlice,
+                                    soilPolygons = soilPolys,
+                                    weights = wMap,
+                                    partners = pList,
+                                    direction = partitionDirection
+                                )
+                            } else {
+                                emptyList()
+                            }
+                            visualSlices = slices
+
                             partitionReport = buildString {
                                 appendLine("إجمالي المساحة المصنفة: ${"%.2f".format(totalEnteredSoil)} م²")
-                                appendLine("— توزيع الأنصبة العادلة —")
-                                allocations.forEach { al ->
-                                    appendLine("• ${al.partnerName} (${"%.1f".format(al.sharePercentage)}%):")
-                                    appendLine("   يعادل ${"%.2f".format(al.equivalentAreaInClay1SqM)} م² في طين درجة أولى")
-                                    appendLine("   أو ${"%.2f".format(al.equivalentAreaInMixedSqM)} م² في التربة المختلطة")
+                                appendLine("— توزيع الأنصبة العادلة (${partitionDirection.arabicTitle}) —")
+                                if (slices.isNotEmpty()) {
+                                    slices.forEach { sl ->
+                                        appendLine("• ${sl.partnerName} (${"%.1f".format(sl.sharePercentage)}%):")
+                                        appendLine("   المساحة المرسومة على الخريطة: ${"%.2f".format(sl.actualAreaSqM)} م²")
+                                        appendLine("   القيمة الموزونة المكافئة: ${"%.2f".format(sl.equivalentValueSqM)} وحدة")
+                                    }
+                                } else {
+                                    allocations.forEach { al ->
+                                        appendLine("• ${al.partnerName} (${"%.1f".format(al.sharePercentage)}%):")
+                                        appendLine("   يعادل ${"%.2f".format(al.equivalentAreaInClay1SqM)} م² في طين درجة أولى")
+                                        appendLine("   أو ${"%.2f".format(al.equivalentAreaInMixedSqM)} م² في التربة المختلطة")
+                                    }
                                 }
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("احتساب القسمة العادلة")
+                        Text("احتساب ورسم حدود القسمة على الخريطة")
                     }
                 }
 
