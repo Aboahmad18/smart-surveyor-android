@@ -137,11 +137,9 @@ fun FullScreenSurveyApp() {
         )
     }
 
-    // طبقة الأشكال المستوردة من المجلد بالكامل
     val backgroundFeatures = remember { mutableStateListOf<ImportedFeature>() }
     var activeFeatureName by remember { mutableStateOf("شكل جديد") }
 
-    // الشكل النشط حالياً للقياس والتحرير
     val points = remember { mutableStateListOf<LatLngPoint>() }
     var shapeMode by remember { mutableStateOf(ShapeMode.POLYGON) }
     var isEditMode by remember { mutableStateOf(true) }
@@ -177,6 +175,7 @@ fun FullScreenSurveyApp() {
         )
     }
     var partitionReport by remember { mutableStateOf("") }
+    var detectedSoilSummaryMsg by remember { mutableStateOf("") }
 
     var showCreateMenu by remember { mutableStateOf(false) }
     var showShapeActionDialog by remember { mutableStateOf(false) }
@@ -192,6 +191,33 @@ fun FullScreenSurveyApp() {
         val reqDiags = (points.size - 2).coerceAtLeast(0)
         while (manualDiagonals.size < reqDiags) manualDiagonals.add("")
         while (manualDiagonals.size > reqDiags) manualDiagonals.removeAt(manualDiagonals.size - 1)
+    }
+
+    // تجميع مساحات أنواع التربة الخمسة تلقائياً من أسماء المضلعات الفرعية المستوردة
+    fun aggregateSoilZonesFromFeatures(features: List<ImportedFeature>): Int {
+        val totals = SoilType.values().associateWith { 0.0 }.toMutableMap()
+        var matchedCount = 0
+
+        for (feat in features) {
+            if (!feat.isPolygon || feat.points.size < 3) continue
+            val detectedType = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)
+            if (detectedType != null) {
+                val area = SurveyMathEngine.calculatePolygonArea(SurveyMathEngine.toLocalMeters(feat.points))
+                totals[detectedType] = (totals[detectedType] ?: 0.0) + area
+                matchedCount++
+            }
+        }
+
+        if (matchedCount > 0) {
+            SoilType.values().forEach { soil ->
+                val sumVal = totals[soil] ?: 0.0
+                soilAreas[soil] = if (sumVal > 0.0) "%.2f".format(sumVal) else ""
+            }
+            detectedSoilSummaryMsg = "تم التعرف التلقائي على $matchedCount مضلع تربة وتجميع مساحاتها في الجدول."
+        } else {
+            detectedSoilSummaryMsg = ""
+        }
+        return matchedCount
     }
 
     fun selectFeatureAsActive(feature: ImportedFeature) {
@@ -226,7 +252,9 @@ fun FullScreenSurveyApp() {
                 backgroundFeatures.clear()
                 backgroundFeatures.addAll(importedList)
 
-                // اختيار أكبر مضلع (أو أول شكل) ليكون الشكل النشط تلقائياً
+                // تجميع مساحات التربة تلقائياً من أسماء المضلعات
+                val soilZonesMatched = aggregateSoilZonesFromFeatures(importedList)
+
                 val primary = importedList
                     .filter { it.isPolygon }
                     .maxByOrNull { SurveyMathEngine.calculatePolygonArea(SurveyMathEngine.toLocalMeters(it.points)) }
@@ -234,11 +262,12 @@ fun FullScreenSurveyApp() {
 
                 selectFeatureAsActive(primary)
 
-                Toast.makeText(
-                    context,
-                    "تم استيراد ${importedList.size} شكل من المجلد بنجاح",
-                    Toast.LENGTH_LONG
-                ).show()
+                val toastMsg = if (soilZonesMatched > 0) {
+                    "استُورد ${importedList.size} شكل، وصُنّفت $soilZonesMatched مناطق تربة تلقائياً!"
+                } else {
+                    "تم استيراد ${importedList.size} شكل من المجلد بنجاح"
+                }
+                Toast.makeText(context, toastMsg, Toast.LENGTH_LONG).show()
 
                 val allGeoPoints = importedList.flatMap { f -> f.points.map { GeoPoint(it.lat, it.lng) } }
                 mapViewRef?.let { mv ->
@@ -298,20 +327,25 @@ fun FullScreenSurveyApp() {
                 })
                 mapView.overlays.add(eventsOverlay)
 
-                // 1. رسم جميع الأشكال المستوردة من المجلد في الخلفية (قابلة للنقر لتحديدها)
+                // 1. رسم جميع الأشكال المستوردة في الخلفية مع تلوين كل نوع تربة بلونه المميز
                 backgroundFeatures.forEach { feat ->
                     if (feat.name == activeFeatureName && feat.points.size == points.size) return@forEach
 
                     if (feat.isPolygon && feat.points.size >= 3) {
+                        val soilType = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)
+                        val fillCol = soilType?.fillArgb ?: AndroidColor.argb(35, 0, 150, 136)
+                        val strokeCol = soilType?.strokeRgb ?: AndroidColor.rgb(0, 150, 136)
+
                         val bgPoly = Polygon().apply {
                             this.points = feat.points.map { GeoPoint(it.lat, it.lng) }
-                            fillPaint.color = AndroidColor.argb(35, 0, 150, 136)
-                            outlinePaint.color = AndroidColor.rgb(0, 150, 136)
-                            outlinePaint.strokeWidth = 3f
+                            fillPaint.color = fillCol
+                            outlinePaint.color = strokeCol
+                            outlinePaint.strokeWidth = 3.5f
                             setOnClickListener { _, _, _ ->
                                 if (!isEditMode) {
                                     selectFeatureAsActive(feat)
-                                    Toast.makeText(context, "تم تحديد: ${feat.name}", Toast.LENGTH_SHORT).show()
+                                    val label = soilType?.arabicName ?: feat.name
+                                    Toast.makeText(context, "تحديد: ${feat.name} ($label)", Toast.LENGTH_SHORT).show()
                                 }
                                 true
                             }
@@ -325,7 +359,7 @@ fun FullScreenSurveyApp() {
                             setOnClickListener { _, _, _ ->
                                 if (!isEditMode) {
                                     selectFeatureAsActive(feat)
-                                    Toast.makeText(context, "تم تحديد: ${feat.name}", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "تحديد: ${feat.name}", Toast.LENGTH_SHORT).show()
                                 }
                                 true
                             }
@@ -338,7 +372,7 @@ fun FullScreenSurveyApp() {
                 if (shapeMode == ShapeMode.POLYGON && points.size >= 3) {
                     val poly = Polygon().apply {
                         this.points = points.map { GeoPoint(it.lat, it.lng) }
-                        fillPaint.color = AndroidColor.argb(60, 25, 118, 210)
+                        fillPaint.color = AndroidColor.argb(55, 25, 118, 210)
                         outlinePaint.color = AndroidColor.rgb(25, 118, 210)
                         outlinePaint.strokeWidth = 4.5f
                         setOnClickListener { _, _, _ ->
@@ -680,6 +714,7 @@ fun FullScreenSurveyApp() {
                             correctedPts = emptyList()
                             approvedAreaSqM = 0.0
                             reportText = ""
+                            detectedSoilSummaryMsg = ""
                             isEditMode = true
                             showShapeActionDialog = false
                         },
@@ -779,6 +814,33 @@ fun FullScreenSurveyApp() {
                     else 0.0
                     Text("تصنيف التربة الخمسة وقسمة الأنصبة", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                     Text("المساحة الكلية المرجعية: ${"%.2f".format(totalRef)} م²", color = Color(0xFF1B5E20))
+
+                    if (detectedSoilSummaryMsg.isNotEmpty()) {
+                        Text(
+                            text = detectedSoilSummaryMsg,
+                            color = Color(0xFF00695C),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    if (backgroundFeatures.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = {
+                                val count = aggregateSoilZonesFromFeatures(backgroundFeatures)
+                                if (count == 0) {
+                                    Toast.makeText(
+                                        context,
+                                        "لم تُطابق أسماء المضلعات أنواع التربة الخمسة",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("إعادة تجميع المساحات من المضلعات المستوردة")
+                        }
+                    }
                 }
 
                 items(SoilType.values().toList()) { soil ->
