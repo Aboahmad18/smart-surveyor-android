@@ -357,6 +357,8 @@ fun FullScreenSurveyApp() {
                             outlinePaint.strokeWidth = 3.5f
                         }
                         mapView.overlays.add(bgLine)
+                    } else {
+                        Unit
                     }
                 }
 
