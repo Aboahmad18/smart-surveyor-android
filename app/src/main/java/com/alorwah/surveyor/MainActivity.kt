@@ -2,6 +2,7 @@ package com.alorwah.surveyor
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
@@ -99,7 +100,7 @@ val EsriSatelliteTileSource = object : OnlineTileSourceBase(
     }
 }
 
-fun createTinyVertexDrawable(context: android.content.Context, isEditing: Boolean): BitmapDrawable {
+fun createTinyVertexDrawable(context: Context, isEditing: Boolean): BitmapDrawable {
     val sizePx = (14 * context.resources.displayMetrics.density).toInt().coerceAtLeast(16)
     val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
@@ -116,6 +117,147 @@ fun createTinyVertexDrawable(context: android.content.Context, isEditing: Boolea
 }
 
 enum class ShapeMode { POLYGON, LINE }
+
+private fun redrawMapOverlays(
+    mapView: MapView,
+    context: Context,
+    mapMode: Int,
+    backgroundFeatures: List<ImportedFeature>,
+    activeFeatureName: String,
+    activePoints: MutableList<LatLngPoint>,
+    shapeMode: ShapeMode,
+    isEditMode: Boolean,
+    correctedPts: List<LatLngPoint>,
+    onAddPoint: (Double, Double) -> Unit,
+    onSelectFeature: (ImportedFeature) -> Unit,
+    onOpenShapeDialog: () -> Unit,
+    onRemovePointAt: (Int) -> Unit,
+    onDragPointEnd: (Int, Double, Double) -> Unit
+) {
+    val targetSource = when (mapMode) {
+        0 -> GoogleHybridTileSource
+        1 -> EsriSatelliteTileSource
+        else -> TileSourceFactory.MAPNIK
+    }
+    if (mapView.tileProvider.tileSource.name() != targetSource.name()) {
+        mapView.setTileSource(targetSource)
+    }
+    mapView.overlays.clear()
+
+    val eventsOverlay = MapEventsOverlay(object : MapEventsReceiver {
+        override fun singleTapConfirmedHelper(p: GeoPoint): Boolean {
+            if (isEditMode) {
+                onAddPoint(p.latitude, p.longitude)
+            } else if (activePoints.size >= 2) {
+                onOpenShapeDialog()
+            }
+            return true
+        }
+
+        override fun longPressHelper(p: GeoPoint): Boolean {
+            if (activePoints.size >= 2) {
+                onOpenShapeDialog()
+            }
+            return true
+        }
+    })
+    mapView.overlays.add(eventsOverlay)
+
+    for (feat in backgroundFeatures) {
+        val isSameAsActive = (feat.name == activeFeatureName && feat.points.size == activePoints.size)
+        if (!isSameAsActive) {
+            if (feat.isPolygon && feat.points.size >= 3) {
+                val soilType = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)
+                val fillCol = soilType?.fillArgb ?: AndroidColor.argb(35, 0, 150, 136)
+                val strokeCol = soilType?.strokeRgb ?: AndroidColor.rgb(0, 150, 136)
+
+                val bgPoly = Polygon()
+                bgPoly.points = feat.points.map { GeoPoint(it.lat, it.lng) }
+                bgPoly.fillPaint.color = fillCol
+                bgPoly.outlinePaint.color = strokeCol
+                bgPoly.outlinePaint.strokeWidth = 3.5f
+                bgPoly.setOnClickListener { _, _, _ ->
+                    if (!isEditMode) {
+                        onSelectFeature(feat)
+                        val label = soilType?.arabicName ?: feat.name
+                        Toast.makeText(context, "تحديد: ${feat.name} ($label)", Toast.LENGTH_SHORT).show()
+                    }
+                    true
+                }
+                mapView.overlays.add(bgPoly)
+            } else if (feat.points.size >= 2) {
+                val bgLine = Polyline()
+                bgLine.setPoints(feat.points.map { GeoPoint(it.lat, it.lng) })
+                bgLine.outlinePaint.color = AndroidColor.rgb(255, 152, 0)
+                bgLine.outlinePaint.strokeWidth = 3.5f
+                mapView.overlays.add(bgLine)
+            }
+        }
+    }
+
+    if (shapeMode == ShapeMode.POLYGON && activePoints.size >= 3) {
+        val poly = Polygon()
+        poly.points = activePoints.map { GeoPoint(it.lat, it.lng) }
+        poly.fillPaint.color = AndroidColor.argb(55, 25, 118, 210)
+        poly.outlinePaint.color = AndroidColor.rgb(25, 118, 210)
+        poly.outlinePaint.strokeWidth = 4.5f
+        poly.setOnClickListener { _, _, _ ->
+            onOpenShapeDialog()
+            true
+        }
+        mapView.overlays.add(poly)
+    } else if (activePoints.size >= 2) {
+        val line = Polyline()
+        line.setPoints(activePoints.map { GeoPoint(it.lat, it.lng) })
+        line.outlinePaint.color = AndroidColor.rgb(255, 235, 59)
+        line.outlinePaint.strokeWidth = 5f
+        mapView.overlays.add(line)
+    }
+
+    if (correctedPts.size >= 3) {
+        val corrPoly = Polygon()
+        corrPoly.points = correctedPts.map { GeoPoint(it.lat, it.lng) }
+        corrPoly.fillPaint.color = AndroidColor.argb(65, 46, 125, 50)
+        corrPoly.outlinePaint.color = AndroidColor.rgb(46, 125, 50)
+        corrPoly.outlinePaint.strokeWidth = 5f
+        corrPoly.setOnClickListener { _, _, _ ->
+            onOpenShapeDialog()
+            true
+        }
+        mapView.overlays.add(corrPoly)
+    }
+
+    val tinyIcon = createTinyVertexDrawable(context, isEditMode)
+    for (idx in activePoints.indices) {
+        val pt = activePoints[idx]
+        val marker = Marker(mapView)
+        marker.position = GeoPoint(pt.lat, pt.lng)
+        marker.icon = tinyIcon
+        marker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+        marker.isDraggable = isEditMode
+        marker.setOnMarkerDragListener(object : Marker.OnMarkerDragListener {
+            override fun onMarkerDrag(m: Marker?) {}
+            override fun onMarkerDragStart(m: Marker?) {}
+            override fun onMarkerDragEnd(m: Marker?) {
+                val pos = m?.position
+                if (pos != null) {
+                    onDragPointEnd(idx, pos.latitude, pos.longitude)
+                }
+            }
+        })
+        marker.setOnMarkerClickListener { _, _ ->
+            if (isEditMode) {
+                onRemovePointAt(idx)
+            } else {
+                onOpenShapeDialog()
+            }
+            true
+        }
+        mapView.overlays.add(marker)
+    }
+
+    mapView.invalidate()
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("MissingPermission")
@@ -199,12 +341,13 @@ fun FullScreenSurveyApp() {
         var matchedCount = 0
 
         for (feat in features) {
-            if (!feat.isPolygon || feat.points.size < 3) continue
-            val detectedType = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)
-            if (detectedType != null) {
-                val area = SurveyMathEngine.calculatePolygonArea(SurveyMathEngine.toLocalMeters(feat.points))
-                totals[detectedType] = (totals[detectedType] ?: 0.0) + area
-                matchedCount++
+            if (feat.isPolygon && feat.points.size >= 3) {
+                val detectedType = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)
+                if (detectedType != null) {
+                    val area = SurveyMathEngine.calculatePolygonArea(SurveyMathEngine.toLocalMeters(feat.points))
+                    totals[detectedType] = (totals[detectedType] ?: 0.0) + area
+                    matchedCount++
+                }
             }
         }
 
@@ -300,139 +443,29 @@ fun FullScreenSurveyApp() {
                 }
             },
             update = { mapView ->
-                val targetSource = when (mapMode) {
-                    0 -> GoogleHybridTileSource
-                    1 -> EsriSatelliteTileSource
-                    else -> TileSourceFactory.MAPNIK
-                }
-                if (mapView.tileProvider.tileSource.name() != targetSource.name()) {
-                    mapView.setTileSource(targetSource)
-                }
-                mapView.overlays.clear()
-
-                val eventsOverlay = MapEventsOverlay(object : MapEventsReceiver {
-                    override fun singleTapConfirmedHelper(p: GeoPoint): Boolean {
-                        if (isEditMode) {
-                            addPoint(p.latitude, p.longitude)
-                        } else if (activePoints.size >= 2) {
-                            showShapeActionDialog = true
-                        }
-                        return true
+                redrawMapOverlays(
+                    mapView = mapView,
+                    context = context,
+                    mapMode = mapMode,
+                    backgroundFeatures = backgroundFeatures.toList(),
+                    activeFeatureName = activeFeatureName,
+                    activePoints = activePoints,
+                    shapeMode = shapeMode,
+                    isEditMode = isEditMode,
+                    correctedPts = correctedPts,
+                    onAddPoint = { lat, lng -> addPoint(lat, lng) },
+                    onSelectFeature = { feat -> selectFeatureAsActive(feat) },
+                    onOpenShapeDialog = { showShapeActionDialog = true },
+                    onRemovePointAt = { idx ->
+                        activePoints.removeAt(idx)
+                        syncInputs()
+                        Toast.makeText(context, "حُذفت النقطة ${idx + 1}", Toast.LENGTH_SHORT).show()
+                    },
+                    onDragPointEnd = { idx, lat, lng ->
+                        activePoints[idx] = LatLngPoint(lat, lng)
+                        correctedPts = emptyList()
                     }
-                    override fun longPressHelper(p: GeoPoint): Boolean {
-                        if (activePoints.size >= 2) showShapeActionDialog = true
-                        return true
-                    }
-                })
-                mapView.overlays.add(eventsOverlay)
-
-                // 1. رسم جميع الأشكال المستوردة في الخلفية (باستخدام حلقة for لتجنب خطأ expression في Kotlin)
-                for (feat in backgroundFeatures) {
-                    if (feat.name == activeFeatureName && feat.points.size == activePoints.size) {
-                        continue
-                    }
-
-                    if (feat.isPolygon && feat.points.size >= 3) {
-                        val soilType = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)
-                        val fillCol = soilType?.fillArgb ?: AndroidColor.argb(35, 0, 150, 136)
-                        val strokeCol = soilType?.strokeRgb ?: AndroidColor.rgb(0, 150, 136)
-
-                        val bgPoly = Polygon().apply {
-                            points = feat.points.map { GeoPoint(it.lat, it.lng) }
-                            fillPaint.color = fillCol
-                            outlinePaint.color = strokeCol
-                            outlinePaint.strokeWidth = 3.5f
-                            setOnClickListener { _, _, _ ->
-                                if (!isEditMode) {
-                                    selectFeatureAsActive(feat)
-                                    val label = soilType?.arabicName ?: feat.name
-                                    Toast.makeText(context, "تحديد: ${feat.name} ($label)", Toast.LENGTH_SHORT).show()
-                                }
-                                true
-                            }
-                        }
-                        mapView.overlays.add(bgPoly)
-                    } else if (feat.points.size >= 2) {
-                        val bgLine = Polyline().apply {
-                            setPoints(feat.points.map { GeoPoint(it.lat, it.lng) })
-                            outlinePaint.color = AndroidColor.rgb(255, 152, 0)
-                            outlinePaint.strokeWidth = 3.5f
-                        }
-                        mapView.overlays.add(bgLine)
-                    }
-                }
-
-                // 2. رسم الشكل النشط حالياً
-                if (shapeMode == ShapeMode.POLYGON && activePoints.size >= 3) {
-                    val poly = Polygon().apply {
-                        points = activePoints.map { GeoPoint(it.lat, it.lng) }
-                        fillPaint.color = AndroidColor.argb(55, 25, 118, 210)
-                        outlinePaint.color = AndroidColor.rgb(25, 118, 210)
-                        outlinePaint.strokeWidth = 4.5f
-                        setOnClickListener { _, _, _ ->
-                            showShapeActionDialog = true
-                            true
-                        }
-                    }
-                    mapView.overlays.add(poly)
-                } else if (activePoints.size >= 2) {
-                    val line = Polyline().apply {
-                        setPoints(activePoints.map { GeoPoint(it.lat, it.lng) })
-                        outlinePaint.color = AndroidColor.rgb(255, 235, 59)
-                        outlinePaint.strokeWidth = 5f
-                    }
-                    mapView.overlays.add(line)
-                }
-
-                // 3. رسم المضلع المصحح بالأخضر
-                if (correctedPts.size >= 3) {
-                    val corrPoly = Polygon().apply {
-                        points = correctedPts.map { GeoPoint(it.lat, it.lng) }
-                        fillPaint.color = AndroidColor.argb(65, 46, 125, 50)
-                        outlinePaint.color = AndroidColor.rgb(46, 125, 50)
-                        outlinePaint.strokeWidth = 5f
-                        setOnClickListener { _, _, _ ->
-                            showShapeActionDialog = true
-                            true
-                        }
-                    }
-                    mapView.overlays.add(corrPoly)
-                }
-
-                // 4. رسم نقاط الشكل النشط
-                val tinyIcon = createTinyVertexDrawable(context, isEditMode)
-                for (idx in activePoints.indices) {
-                    val pt = activePoints[idx]
-                    val marker = Marker(mapView).apply {
-                        position = GeoPoint(pt.lat, pt.lng)
-                        icon = tinyIcon
-                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                        isDraggable = isEditMode
-                        setOnMarkerDragListener(object : Marker.OnMarkerDragListener {
-                            override fun onMarkerDrag(m: Marker?) {}
-                            override fun onMarkerDragStart(m: Marker?) {}
-                            override fun onMarkerDragEnd(m: Marker?) {
-                                m?.position?.let { newPos ->
-                                    activePoints[idx] = LatLngPoint(newPos.latitude, newPos.longitude)
-                                    correctedPts = emptyList()
-                                }
-                            }
-                        })
-                        setOnMarkerClickListener { _, _ ->
-                            if (isEditMode) {
-                                activePoints.removeAt(idx)
-                                syncInputs()
-                                Toast.makeText(context, "حُذفت النقطة ${idx + 1}", Toast.LENGTH_SHORT).show()
-                            } else {
-                                showShapeActionDialog = true
-                            }
-                            true
-                        }
-                    }
-                    mapView.overlays.add(marker)
-                }
-
-                mapView.invalidate()
+                )
             }
         )
 
