@@ -326,9 +326,11 @@ fun FullScreenSurveyApp() {
                 })
                 mapView.overlays.add(eventsOverlay)
 
-                // 1. رسم جميع الأشكال المستوردة في الخلفية
-                backgroundFeatures.forEach { feat ->
-                    if (feat.name == activeFeatureName && feat.points.size == activePoints.size) return@forEach
+                // 1. رسم جميع الأشكال المستوردة في الخلفية (باستخدام حلقة for لتجنب خطأ expression في Kotlin)
+                for (feat in backgroundFeatures) {
+                    if (feat.name == activeFeatureName && feat.points.size == activePoints.size) {
+                        continue
+                    }
 
                     if (feat.isPolygon && feat.points.size >= 3) {
                         val soilType = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)
@@ -357,8 +359,6 @@ fun FullScreenSurveyApp() {
                             outlinePaint.strokeWidth = 3.5f
                         }
                         mapView.overlays.add(bgLine)
-                    } else {
-                        Unit
                     }
                 }
 
@@ -401,7 +401,8 @@ fun FullScreenSurveyApp() {
 
                 // 4. رسم نقاط الشكل النشط
                 val tinyIcon = createTinyVertexDrawable(context, isEditMode)
-                activePoints.forEachIndexed { idx, pt ->
+                for (idx in activePoints.indices) {
+                    val pt = activePoints[idx]
                     val marker = Marker(mapView).apply {
                         position = GeoPoint(pt.lat, pt.lng)
                         icon = tinyIcon
@@ -641,7 +642,6 @@ fun FullScreenSurveyApp() {
         }
     }
 
-    // نافذة اختيار أي شكل أو خط من قائمة المجلد المستورد بلمسة واحدة
     if (showFeaturesListSheet) {
         ModalBottomSheet(onDismissRequest = { showFeaturesListSheet = false }) {
             LazyColumn(
