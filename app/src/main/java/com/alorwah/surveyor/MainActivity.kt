@@ -866,16 +866,31 @@ fun FullScreenSurveyApp() {
                     }
 
                     if (visualSlices.isNotEmpty()) {
-                        OutlinedButton(
-                            onClick = {
-                                visualSlices = emptyList()
-                                showShapeActionDialog = false
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("إخفاء خطوط القسمة من الخريطة")
-                        }
-                    }
+                     Button(
+                         onClick = {
+                             showShapeActionDialog = false
+                             KmlExporter.exportPartitionSlicesKml(
+                                 context = context,
+                                 projectTitle = "قسمة_${activeFeatureName}",
+                                 slices = visualSlices,
+                                 summaryReport = partitionReport
+                             )
+                         },
+                         modifier = Modifier.fillMaxWidth()
+                     ) {
+                         Text("📤 تصدير شرائح القسمة وعلامات الفرز (KML)")
+                     }
+
+                     OutlinedButton(
+                         onClick = {
+                             visualSlices = emptyList()
+                             showShapeActionDialog = false
+                         },
+                         modifier = Modifier.fillMaxWidth()
+                     ) {
+                         Text("إخفاء خطوط القسمة من الخريطة")
+                     }
+                 }
 
                     OutlinedButton(
                         onClick = {
@@ -1208,12 +1223,29 @@ fun FullScreenSurveyApp() {
                 }
 
                 if (partitionReport.isNotEmpty()) {
-                    item {
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Text(partitionReport, modifier = Modifier.padding(12.dp))
-                        }
-                    }
-                }
+                 item {
+                     Card(modifier = Modifier.fillMaxWidth()) {
+                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                             Text(partitionReport)
+                             if (visualSlices.isNotEmpty()) {
+                                 Button(
+                                     onClick = {
+                                         KmlExporter.exportPartitionSlicesKml(
+                                             context = context,
+                                             projectTitle = "قسمة_${activeFeatureName}",
+                                             slices = visualSlices,
+                                             summaryReport = partitionReport
+                                         )
+                                     },
+                                     modifier = Modifier.fillMaxWidth()
+                                 ) {
+                                     Text("📤 تصدير شرائح القسمة وعلامات الفرز (KML)")
+                                 }
+                             }
+                         }
+                     }
+                 }
+             }
 
                 item { Spacer(modifier = Modifier.height(24.dp)) }
             }
