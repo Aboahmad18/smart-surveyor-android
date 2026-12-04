@@ -2,9 +2,11 @@ package com.alorwah.surveyor.engine
 
 import android.graphics.Color as AndroidColor
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 enum class SoilType(
     val arabicName: String,
@@ -20,13 +22,16 @@ enum class SoilType(
 }
 
 enum class PartitionDirection(val arabicTitle: String) {
-    NORTH_TO_SOUTH("من الشمال إلى الجنوب (خطوط عرضية)"),
-    EAST_TO_WEST("من الشرق إلى الغرب (خطوط طولية)")
+    ALONG_LAND_AXIS("مستوٍ مع امتداد الأرض (متعامد مع الطول)"),
+    PARALLEL_TO_FIRST_EDGE("موازٍ للحد الأول (الضلع 1-2)"),
+    NORTH_TO_SOUTH("من الشمال إلى الجنوب (أفقي)"),
+    EAST_TO_WEST("من الشرق إلى الغرب (عمودي)")
 }
 
 data class SoilZone(val id: Int, val type: SoilType, val areaSqM: Double)
 
-data class SoilPolygonFeature(
+data class NamedSoilPolygon(
+    val name: String,
     val type: SoilType,
     val points: List<LatLngPoint>
 )
@@ -42,10 +47,17 @@ data class PartnerAllocation(
 )
 
 data class VisualPartnerSlice(
+    val polygonTitle: String,
     val partnerName: String,
     val sharePercentage: Double,
     val actualAreaSqM: Double,
     val equivalentValueSqM: Double,
+    val rightSideLengthM: Double,
+    val leftSideLengthM: Double,
+    val cumulativeRightM: Double,
+    val cumulativeLeftM: Double,
+    val dividerStart: LatLngPoint?,
+    val dividerEnd: LatLngPoint?,
     val fillArgb: Int,
     val strokeRgb: Int,
     val polygonPoints: List<LatLngPoint>
@@ -54,25 +66,36 @@ data class VisualPartnerSlice(
 object SoilAndPartitionEngine {
 
     private val slicePalette = listOf(
-        Pair(AndroidColor.argb(85, 21, 101, 192), AndroidColor.rgb(13, 71, 161)),
-        Pair(AndroidColor.argb(85, 156, 39, 176), AndroidColor.rgb(106, 27, 154)),
-        Pair(AndroidColor.argb(85, 0, 131, 143), AndroidColor.rgb(0, 96, 100)),
-        Pair(AndroidColor.argb(85, 198, 40, 40), AndroidColor.rgb(183, 28, 28)),
-        Pair(AndroidColor.argb(85, 230, 81, 0), AndroidColor.rgb(191, 54, 12)),
-        Pair(AndroidColor.argb(85, 40, 53, 147), AndroidColor.rgb(26, 35, 126))
+        Pair(AndroidColor.argb(90, 21, 101, 192), AndroidColor.rgb(13, 71, 161)),
+        Pair(AndroidColor.argb(90, 156, 39, 176), AndroidColor.rgb(106, 27, 154)),
+        Pair(AndroidColor.argb(90, 0, 131, 143), AndroidColor.rgb(0, 96, 100)),
+        Pair(AndroidColor.argb(90, 198, 40, 40), AndroidColor.rgb(183, 28, 28)),
+        Pair(AndroidColor.argb(90, 230, 81, 0), AndroidColor.rgb(191, 54, 12)),
+        Pair(AndroidColor.argb(90, 40, 53, 147), AndroidColor.rgb(26, 35, 126)),
+        Pair(AndroidColor.argb(90, 0, 105, 92), AndroidColor.rgb(0, 77, 64)),
+        Pair(AndroidColor.argb(90, 173, 20, 87), AndroidColor.rgb(136, 14, 79)),
+        Pair(AndroidColor.argb(90, 85, 139, 47), AndroidColor.rgb(51, 105, 30)),
+        Pair(AndroidColor.argb(90, 109, 76, 65), AndroidColor.rgb(62, 39, 35)),
+        Pair(AndroidColor.argb(90, 2, 119, 189), AndroidColor.rgb(1, 87, 155))
     )
 
+    // التعرف الذكي على نوع التربة مع تجاهل أرقام الترقيم في بداية الاسم مثل "1- طين درجة أولى" أو "2- حجر"
     fun detectSoilTypeFromName(rawName: String): SoilType? {
-        val n = rawName.trim()
-            .replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه")
+        val cleaned = rawName.trim()
+            .replace(Regex("^[0-9٠-٩]+\\s*[-–—_.)]+\\s*"), "")
+            .replace("أ", "ا")
+            .replace("إ", "ا")
+            .replace("آ", "ا")
+            .replace("ة", "ه")
             .lowercase()
+
         return when {
-            n.contains("مختلط") || n.contains("خليط") -> SoilType.MIXED
-            n.contains("حجر") || n.contains("صخر") -> SoilType.STONE
-            n.contains("اولى") || n.contains("اول") || n.contains("1") || n.contains("١") -> SoilType.CLAY_1
-            n.contains("ثاني") || n.contains("2") || n.contains("٢") -> SoilType.CLAY_2
-            n.contains("ثالث") || n.contains("3") || n.contains("٣") -> SoilType.CLAY_3
-            n.contains("طين") -> SoilType.CLAY_1
+            cleaned.contains("مختلط") || cleaned.contains("خليط") -> SoilType.MIXED
+            cleaned.contains("حجر") || cleaned.contains("صخر") -> SoilType.STONE
+            cleaned.contains("اولى") || cleaned.contains("اول") || cleaned.contains("درجه 1") || cleaned.contains("طين 1") || cleaned.contains("١") -> SoilType.CLAY_1
+            cleaned.contains("ثاني") || cleaned.contains("درجه 2") || cleaned.contains("طين 2") || cleaned.contains("٢") -> SoilType.CLAY_2
+            cleaned.contains("ثالث") || cleaned.contains("درجه 3") || cleaned.contains("طين 3") || cleaned.contains("٣") -> SoilType.CLAY_3
+            cleaned.contains("طين") -> SoilType.CLAY_1
             else -> null
         }
     }
@@ -103,150 +126,262 @@ object SoilAndPartitionEngine {
         }
     }
 
-    // تقسيم المضلع بصرياً إلى شرائح متجاورة مع مراعاة أوزان التربة داخل كل شريحة
-    fun generateVisualSlices(
-        outerBoundary: List<LatLngPoint>,
-        soilPolygons: List<SoilPolygonFeature>,
+    // تحليل وتوليد خطة القرعة العادلة للأنصبة المتفاوتة
+    fun buildLotteryRecommendation(partners: List<PartnerShare>, totalWeightedUnits: Double): String {
+        val totalShares = partners.sumOf { it.shareUnits }
+        if (totalShares <= 0.0 || partners.isEmpty()) return ""
+
+        // البحث عن أفضل عدد حصص قرعة متساوية (من 3 إلى 12 حصة) يطابق نسب الشركاء بأقل فرق
+        var bestDivisor = 5
+        var bestError = Double.MAX_VALUE
+        for (div in 3..12) {
+            var err = 0.0
+            for (p in partners) {
+                val exactLots = (p.shareUnits / totalShares) * div
+                err += abs(exactLots - exactLots.roundToInt())
+            }
+            if (err < bestError) {
+                bestError = err
+                bestDivisor = div
+            }
+        }
+
+        val unitValue = totalWeightedUnits / bestDivisor
+        return buildString {
+            appendLine("🎲 مقترح إجراء القرعة العادلة (توحيد السهام):")
+            appendLine("• تُقسّم القيمة الكلية للأرض إلى ($bestDivisor) وحدات قرعة متساوية تماماً، قيمة كل وحدة = ${"%.2f".format(unitValue)} م² مكافئ (طين درجة أولى).")
+            for (p in partners) {
+                val pct = (p.shareUnits / totalShares) * 100.0
+                val exactLots = (p.shareUnits / totalShares) * bestDivisor
+                val wholeLots = exactLots.roundToInt()
+                val diffLots = exactLots - wholeLots
+                val diffDesc = when {
+                    abs(diffLots) < 0.03 -> "مطابق تماماً"
+                    diffLots > 0 -> "يُضاف له ${"%.2f".format(diffLots)} وحدة ملاصقة بعد السحب"
+                    else -> "يُخصم منه ${"%.2f".format(abs(diffLots))} وحدة من طرف حصته"
+                }
+                appendLine("  - ${p.name} (${"%.2f".format(pct)}%): يستحق ${"%.2f".format(exactLots)} وحدة ← يسحب ($wholeLots) أسهم بالقرعة ($diffDesc).")
+            }
+            appendLine("• طريقة السحب: تُكتب أرقام الوحدات (1 إلى $bestDivisor) أو اتجاه البداية (من رأس القطعة الأولى)، ومن تخرج له القرعة يأخذ وحداته متجاورة (مضمومة) على التوالي.")
+        }
+    }
+
+    private fun computePrincipalAxisAngle(polyXY: List<Pair<Double, Double>>): Double {
+        val cx = polyXY.map { it.first }.average()
+        val cy = polyXY.map { it.second }.average()
+        var sxx = 0.0
+        var syy = 0.0
+        var sxy = 0.0
+        for ((x, y) in polyXY) {
+            val dx = x - cx
+            val dy = y - cy
+            sxx += dx * dx
+            syy += dy * dy
+            sxy += dx * dy
+        }
+        val angle = 0.5 * atan2(2.0 * sxy, sxx - syy)
+        val dirX = cos(angle)
+        val dirY = sin(angle)
+        return if (dirY > 0.1 || (abs(dirY) <= 0.1 && dirX < 0)) {
+            angle + Math.PI
+        } else {
+            angle
+        }
+    }
+
+    // تقسيم مجموعة مضلعات متعددة التربة كوحدة واحدة متكاملة
+    fun generateMultiPolygonVisualSlices(
+        polygons: List<NamedSoilPolygon>,
         weights: Map<SoilType, Double>,
         partners: List<PartnerShare>,
         direction: PartitionDirection
     ): List<VisualPartnerSlice> {
-        if (outerBoundary.size < 3 || partners.isEmpty()) return emptyList()
+        val validPolys = polygons.filter { it.points.size >= 3 }
+        if (validPolys.isEmpty() || partners.isEmpty()) return emptyList()
         val totalShares = partners.sumOf { it.shareUnits }
         if (totalShares <= 0.0) return emptyList()
 
-        val lat0 = outerBoundary.map { it.lat }.average()
-        val lng0 = outerBoundary.map { it.lng }.average()
-        val mPerDegLat = 111132.92
-        val mPerDegLng = 111412.84 * cos(Math.toRadians(lat0))
-
-        fun toXY(p: LatLngPoint): Pair<Double, Double> =
-            Pair((p.lng - lng0) * mPerDegLng, (p.lat - lat0) * mPerDegLat)
-
-        fun toLatLng(x: Double, y: Double): LatLngPoint =
-            LatLngPoint(lat0 + (y / mPerDegLat), lng0 + (x / mPerDegLng))
-
-        val polyXY = outerBoundary.map { toXY(it) }
-        val soilPolysXY = soilPolygons.map { sp ->
-            Pair(weights[sp.type] ?: sp.type.defaultWeight, sp.points.map { toXY(it) })
-        }
-
-        // إذا أردنا التقطيع من الشمال للجنوب، نرتب المحور الأساسي t من الأعلى (أكبر Y) إلى الأسفل (أصغر Y)
-        // وإذا أردنا التقطيع من الشرق للغرب، نرتب المحور الأساسي t من اليمين (أكبر X) إلى اليسار (أصغر X)
-        fun project(pt: Pair<Double, Double>): Pair<Double, Double> {
-            return if (direction == PartitionDirection.NORTH_TO_SOUTH) {
-                Pair(-pt.second, pt.first) // t = -y (يزداد كلما اتجهنا جنوباً), u = x
-            } else {
-                Pair(-pt.first, pt.second) // t = -x (يزداد كلما اتجهنا غرباً), u = y
-            }
-        }
-
-        fun unproject(t: Double, u: Double): Pair<Double, Double> {
-            return if (direction == PartitionDirection.NORTH_TO_SOUTH) {
-                Pair(u, -t)
-            } else {
-                Pair(-t, u)
-            }
-        }
-
-        val projOuter = polyXY.map { project(it) }
-        val minT = projOuter.minOf { it.first }
-        val maxT = projOuter.maxOf { it.first }
-        val spanT = maxT - minT
-        if (spanT <= 0.05) return emptyList()
-
-        // تقسيم المضلع إلى 300 شريط دقيق لحساب المساحة والوزن التكاملي بدقة عالية
-        val steps = 300
-        val dt = spanT / steps
-
-        data class StripInfo(
+        data class StripItem(
+            val polyIdx: Int,
+            val polyName: String,
             val tStart: Double,
             val tEnd: Double,
             val area: Double,
             val weightedValue: Double
         )
 
-        val strips = ArrayList<StripInfo>(steps)
-        for (i in 0 until steps) {
-            val t0 = minT + i * dt
-            val t1 = t0 + dt
-            val tMid = 0.5 * (t0 + t1)
+        data class PolyContext(
+            val polyIdx: Int,
+            val name: String,
+            val weight: Double,
+            val projOuter: List<Pair<Double, Double>>,
+            val minT: Double,
+            val maxT: Double,
+            val cosT: Double,
+            val sinT: Double,
+            val lat0: Double,
+            val lng0: Double,
+            val mPerDegLat: Double,
+            val mPerDegLng: Double
+        )
 
-            val intervals = scanlineIntervals(projOuter, tMid)
-            var stripArea = 0.0
-            var stripWeighted = 0.0
+        val contexts = mutableListOf<PolyContext>()
+        val allStrips = mutableListOf<StripItem>()
 
-            for ((uA, uB) in intervals) {
-                val segLen = (uB - uA).coerceAtLeast(0.0)
-                if (segLen <= 0.0) continue
-                val segArea = segLen * dt
-                stripArea += segArea
+        for (pIdx in validPolys.indices) {
+            val np = validPolys[pIdx]
+            val w = weights[np.type] ?: np.type.defaultWeight
+            val lat0 = np.points.map { it.lat }.average()
+            val lng0 = np.points.map { it.lng }.average()
+            val mPerDegLat = 111132.92
+            val mPerDegLng = 111412.84 * cos(Math.toRadians(lat0))
 
-                // فحص وزن التربة عند مركز القطعة
-                val uMid = 0.5 * (uA + uB)
-                val worldMid = unproject(tMid, uMid)
-                var localWeight = 1.0
-                for ((w, sPoly) in soilPolysXY) {
-                    if (isPointInPolygon(worldMid, sPoly)) {
-                        localWeight = w
-                        break
-                    }
-                }
-                stripWeighted += segArea * localWeight
+            val polyXY = np.points.map {
+                Pair((it.lng - lng0) * mPerDegLng, (it.lat - lat0) * mPerDegLat)
             }
-            strips.add(StripInfo(t0, t1, stripArea, stripWeighted))
+
+            val theta = when (direction) {
+                PartitionDirection.ALONG_LAND_AXIS -> computePrincipalAxisAngle(polyXY)
+                PartitionDirection.PARALLEL_TO_FIRST_EDGE -> {
+                    val p0 = polyXY[0]
+                    val p1 = polyXY[1]
+                    val edgeAngle = atan2(p1.second - p0.second, p1.first - p0.first)
+                    val perp1 = edgeAngle + Math.PI / 2.0
+                    val perp2 = edgeAngle - Math.PI / 2.0
+                    val cx = polyXY.map { it.first }.average() - p0.first
+                    val cy = polyXY.map { it.second }.average() - p0.second
+                    if (cx * cos(perp1) + cy * sin(perp1) >= 0) perp1 else perp2
+                }
+                PartitionDirection.NORTH_TO_SOUTH -> -Math.PI / 2.0
+                PartitionDirection.EAST_TO_WEST -> Math.PI
+            }
+
+            val cosT = cos(theta)
+            val sinT = sin(theta)
+            val projOuter = polyXY.map { (x, y) ->
+                Pair(x * cosT + y * sinT, -x * sinT + y * cosT)
+            }
+
+            val minT = projOuter.minOf { it.first }
+            val maxT = projOuter.maxOf { it.first }
+            val spanT = maxT - minT
+            if (spanT <= 0.05) continue
+
+            val ctx = PolyContext(pIdx, np.name, w, projOuter, minT, maxT, cosT, sinT, lat0, lng0, mPerDegLat, mPerDegLng)
+            contexts.add(ctx)
+
+            val steps = 300
+            val dt = spanT / steps
+            for (i in 0 until steps) {
+                val t0 = minT + i * dt
+                val t1 = t0 + dt
+                val tMid = 0.5 * (t0 + t1)
+                val intervals = scanlineIntervals(projOuter, tMid)
+                var stripArea = 0.0
+                for ((uA, uB) in intervals) {
+                    stripArea += (uB - uA).coerceAtLeast(0.0) * dt
+                }
+                allStrips.add(StripItem(pIdx, np.name, t0, t1, stripArea, stripArea * w))
+            }
         }
 
-        val totalWeighted = strips.sumOf { it.weightedValue }
+        val totalWeighted = allStrips.sumOf { it.weightedValue }
         if (totalWeighted <= 0.0) return emptyList()
 
         val result = mutableListOf<VisualPartnerSlice>()
-        var currentStripIdx = 0
+        var stripCursor = 0
         var accumulatedTarget = 0.0
         var runningWeighted = 0.0
 
-        for (pIdx in partners.indices) {
-            val partner = partners[pIdx]
+        for (partnerIdx in partners.indices) {
+            val partner = partners[partnerIdx]
             val ratio = partner.shareUnits / totalShares
             accumulatedTarget += totalWeighted * ratio
+            val colors = slicePalette[partnerIdx % slicePalette.size]
 
-            val sliceStartT = if (currentStripIdx < strips.size) strips[currentStripIdx].tStart else maxT
-            var sliceEndT = maxT
-            var sliceActualArea = 0.0
-            var sliceWeightedVal = 0.0
-
-            while (currentStripIdx < strips.size) {
-                val st = strips[currentStripIdx]
-                sliceActualArea += st.area
-                sliceWeightedVal += st.weightedValue
+            // قد يمتد نصيب الشريك الواحد داخل مضلع واحد أو يعبر من مضلع إلى المضلع الذي يليه
+            val partnerStrips = mutableListOf<StripItem>()
+            while (stripCursor < allStrips.size) {
+                val st = allStrips[stripCursor]
+                partnerStrips.add(st)
                 runningWeighted += st.weightedValue
-                sliceEndT = st.tEnd
-                currentStripIdx++
-
-                if (pIdx < partners.lastIndex && runningWeighted >= accumulatedTarget) {
+                stripCursor++
+                if (partnerIdx < partners.lastIndex && runningWeighted >= accumulatedTarget) {
                     break
                 }
             }
 
-            // استخراج المضلع الهندسي المقصوص بين sliceStartT و sliceEndT
-            val clippedProj = clipPolygonBetweenT(projOuter, sliceStartT, sliceEndT)
-            if (clippedProj.size >= 3) {
-                val latLngPoly = clippedProj.map { (t, u) ->
-                    val (x, y) = unproject(t, u)
-                    toLatLng(x, y)
+            // تجميع شرائح هذا الشريك حسب كل مضلع لمسه
+            val byPoly = partnerStrips.groupBy { it.polyIdx }
+            for ((polyIdx, pStrips) in byPoly) {
+                val ctx = contexts.firstOrNull { it.polyIdx == polyIdx } ?: continue
+                val sliceStartT = pStrips.minOf { it.tStart }
+                val sliceEndT = pStrips.maxOf { it.tEnd }
+                val sliceArea = pStrips.sumOf { it.area }
+                val sliceWeightVal = pStrips.sumOf { it.weightedValue }
+
+                fun unprojectToLatLng(t: Double, u: Double): LatLngPoint {
+                    val x = t * ctx.cosT - u * ctx.sinT
+                    val y = t * ctx.sinT + u * ctx.cosT
+                    return LatLngPoint(ctx.lat0 + (y / ctx.mPerDegLat), ctx.lng0 + (x / ctx.mPerDegLng))
                 }
-                val colors = slicePalette[pIdx % slicePalette.size]
-                result.add(
-                    VisualPartnerSlice(
-                        partnerName = partner.name,
-                        sharePercentage = ratio * 100.0,
-                        actualAreaSqM = sliceActualArea,
-                        equivalentValueSqM = sliceWeightedVal,
-                        fillArgb = colors.first,
-                        strokeRgb = colors.second,
-                        polygonPoints = latLngPoly
+
+                val startIntervals = scanlineIntervals(ctx.projOuter, (sliceStartT + 0.02).coerceAtMost(ctx.maxT - 0.01))
+                val endIntervals = scanlineIntervals(ctx.projOuter, (sliceEndT - 0.02).coerceAtLeast(ctx.minT + 0.01))
+
+                var rightLenM = sliceEndT - sliceStartT
+                var leftLenM = sliceEndT - sliceStartT
+                var divStartLatLng: LatLngPoint? = null
+                var divEndLatLng: LatLngPoint? = null
+
+                // حساب المسافة التراكمية من بداية هذا المضلع إلى نهاية الشريحة
+                val polyStartIntervals = scanlineIntervals(ctx.projOuter, (ctx.minT + 0.02).coerceAtMost(ctx.maxT - 0.01))
+                var cumLeft = sliceEndT - ctx.minT
+                var cumRight = sliceEndT - ctx.minT
+
+                if (startIntervals.isNotEmpty() && endIntervals.isNotEmpty()) {
+                    val uLeftStart = startIntervals.first().first
+                    val uRightStart = startIntervals.last().second
+                    val uLeftEnd = endIntervals.first().first
+                    val uRightEnd = endIntervals.last().second
+
+                    leftLenM = hypot(sliceEndT - sliceStartT, uLeftEnd - uLeftStart)
+                    rightLenM = hypot(sliceEndT - sliceStartT, uRightEnd - uRightStart)
+
+                    if (polyStartIntervals.isNotEmpty()) {
+                        cumLeft = hypot(sliceEndT - ctx.minT, uLeftEnd - polyStartIntervals.first().first)
+                        cumRight = hypot(sliceEndT - ctx.minT, uRightEnd - polyStartIntervals.last().second)
+                    }
+
+                    // نرسم خط الفرز إذا لم يصل إلى نهاية المضلع الكاملة
+                    if (sliceEndT < ctx.maxT - 0.15) {
+                        divStartLatLng = unprojectToLatLng(sliceEndT, uLeftEnd)
+                        divEndLatLng = unprojectToLatLng(sliceEndT, uRightEnd)
+                    }
+                }
+
+                val clippedProj = clipPolygonBetweenT(ctx.projOuter, sliceStartT, sliceEndT)
+                if (clippedProj.size >= 3) {
+                    val latLngPoly = clippedProj.map { (t, u) -> unprojectToLatLng(t, u) }
+                    result.add(
+                        VisualPartnerSlice(
+                            polygonTitle = ctx.name,
+                            partnerName = partner.name,
+                            sharePercentage = ratio * 100.0,
+                            actualAreaSqM = sliceArea,
+                            equivalentValueSqM = sliceWeightVal,
+                            rightSideLengthM = rightLenM,
+                            leftSideLengthM = leftLenM,
+                            cumulativeRightM = cumRight,
+                            cumulativeLeftM = cumLeft,
+                            dividerStart = divStartLatLng,
+                            dividerEnd = divEndLatLng,
+                            fillArgb = colors.first,
+                            strokeRgb = colors.second,
+                            polygonPoints = latLngPoly
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -273,20 +408,6 @@ object SoilAndPartitionEngine {
         return pairs
     }
 
-    private fun isPointInPolygon(pt: Pair<Double, Double>, poly: List<Pair<Double, Double>>): Boolean {
-        var inside = false
-        val (x, y) = pt
-        for (i in poly.indices) {
-            val (xi, yi) = poly[i]
-            val (xj, yj) = poly[(i + 1) % poly.size]
-            val intersect = ((yi > y) != (yj > y)) &&
-                    (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-12) + xi)
-            if (intersect) inside = !inside
-        }
-        return inside
-    }
-
-    // خوارزمية Sutherland-Hodgman لقص المضلع بدقة بين خطي الفرز tMin و tMax
     private fun clipPolygonBetweenT(
         poly: List<Pair<Double, Double>>,
         tMin: Double,
