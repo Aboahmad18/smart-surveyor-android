@@ -116,6 +116,22 @@ fun createTinyVertexDrawable(context: Context, isEditing: Boolean): BitmapDrawab
     return BitmapDrawable(context.resources, bmp)
 }
 
+fun createDividerPegDrawable(context: Context): BitmapDrawable {
+    val sizePx = (16 * context.resources.displayMetrics.density).toInt().coerceAtLeast(18)
+    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bmp)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    val center = sizePx / 2f
+
+    paint.color = AndroidColor.BLACK
+    canvas.drawCircle(center, center, center, paint)
+
+    paint.color = AndroidColor.YELLOW
+    canvas.drawCircle(center, center, center * 0.70f, paint)
+
+    return BitmapDrawable(context.resources, bmp)
+}
+
 enum class ShapeMode { POLYGON, LINE }
 
 private fun redrawMapOverlays(
@@ -164,13 +180,17 @@ private fun redrawMapOverlays(
     })
     mapView.overlays.add(eventsOverlay)
 
-    // 1. رسم المضلعات والخطوط المستوردة في الخلفية
+    // 1. رسم جميع المضلعات المستوردة في المشروع
     for (feat in backgroundFeatures) {
         val isSameAsActive = (feat.name == activeFeatureName && feat.points.size == activePoints.size)
         if (!isSameAsActive) {
             if (feat.isPolygon && feat.points.size >= 3) {
                 val soilType = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)
-                val fillCol = soilType?.fillArgb ?: AndroidColor.argb(35, 0, 150, 136)
+                val fillCol = if (visualSlices.isEmpty()) {
+                    soilType?.fillArgb ?: AndroidColor.argb(45, 0, 150, 136)
+                } else {
+                    AndroidColor.argb(15, 0, 150, 136)
+                }
                 val strokeCol = soilType?.strokeRgb ?: AndroidColor.rgb(0, 150, 136)
 
                 val bgPoly = Polygon()
@@ -201,7 +221,7 @@ private fun redrawMapOverlays(
     if (shapeMode == ShapeMode.POLYGON && activePoints.size >= 3) {
         val poly = Polygon()
         poly.points = activePoints.map { GeoPoint(it.lat, it.lng) }
-        poly.fillPaint.color = if (visualSlices.isEmpty()) AndroidColor.argb(55, 25, 118, 210) else AndroidColor.argb(15, 25, 118, 210)
+        poly.fillPaint.color = if (visualSlices.isEmpty()) AndroidColor.argb(55, 25, 118, 210) else AndroidColor.argb(12, 25, 118, 210)
         poly.outlinePaint.color = AndroidColor.rgb(25, 118, 210)
         poly.outlinePaint.strokeWidth = 4.5f
         poly.setOnClickListener { _, _, _ ->
@@ -217,7 +237,8 @@ private fun redrawMapOverlays(
         mapView.overlays.add(line)
     }
 
-    // 3. رسم شرائح القسمة المقترحة لكل شريك بالألوان والحدود
+    // 3. رسم شرائح القسمة/القرعة المستوية عبر جميع المضلعات
+    val pegIcon = createDividerPegDrawable(context)
     for (slice in visualSlices) {
         if (slice.polygonPoints.size >= 3) {
             val slicePoly = Polygon()
@@ -228,12 +249,44 @@ private fun redrawMapOverlays(
             slicePoly.setOnClickListener { _, _, _ ->
                 Toast.makeText(
                     context,
-                    "${slice.partnerName} (${"%.1f".format(slice.sharePercentage)}%): المساحة الفعلية ${"%.1f".format(slice.actualAreaSqM)} م²",
+                    "[${slice.polygonTitle}] ${slice.partnerName}: ${"%.1f".format(slice.actualAreaSqM)} م² | حد1=${"%.1f".format(slice.leftSideLengthM)}م، حد2=${"%.1f".format(slice.rightSideLengthM)}م",
                     Toast.LENGTH_LONG
                 ).show()
                 true
             }
             mapView.overlays.add(slicePoly)
+        }
+
+        val pStart = slice.dividerStart
+        val pEnd = slice.dividerEnd
+        if (pStart != null && pEnd != null) {
+            val m1 = Marker(mapView)
+            m1.position = GeoPoint(pStart.lat, pStart.lng)
+            m1.icon = pegIcon
+            m1.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            m1.setOnMarkerClickListener { _, _ ->
+                Toast.makeText(
+                    context,
+                    "علامة فرز (${slice.partnerName}): المسافة من رأس القطعة = ${"%.2f".format(slice.cumulativeLeftM)} م",
+                    Toast.LENGTH_LONG
+                ).show()
+                true
+            }
+            mapView.overlays.add(m1)
+
+            val m2 = Marker(mapView)
+            m2.position = GeoPoint(pEnd.lat, pEnd.lng)
+            m2.icon = pegIcon
+            m2.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            m2.setOnMarkerClickListener { _, _ ->
+                Toast.makeText(
+                    context,
+                    "علامة فرز (${slice.partnerName}): المسافة من رأس القطعة = ${"%.2f".format(slice.cumulativeRightM)} م",
+                    Toast.LENGTH_LONG
+                ).show()
+                true
+            }
+            mapView.overlays.add(m2)
         }
     }
 
@@ -312,7 +365,7 @@ fun FullScreenSurveyApp() {
     var isEditMode by remember { mutableStateOf(true) }
     var correctedPts by remember { mutableStateOf<List<LatLngPoint>>(emptyList()) }
     var visualSlices by remember { mutableStateOf<List<VisualPartnerSlice>>(emptyList()) }
-    var partitionDirection by remember { mutableStateOf(PartitionDirection.NORTH_TO_SOUTH) }
+    var partitionDirection by remember { mutableStateOf(PartitionDirection.ALONG_LAND_AXIS) }
 
     val manualSides = remember { mutableStateListOf<String>() }
     val manualDiagonals = remember { mutableStateListOf<String>() }
@@ -339,8 +392,9 @@ fun FullScreenSurveyApp() {
     }
     val partners = remember {
         mutableStateListOf(
-            Pair("الشريك 1", "1"),
-            Pair("الشريك 2", "1")
+            Pair("الشريك 1", "21.81"),
+            Pair("الشريك 2", "41.80"),
+            Pair("الشريك 3", "36.40")
         )
     }
     var partitionReport by remember { mutableStateOf("") }
@@ -383,7 +437,7 @@ fun FullScreenSurveyApp() {
                 val sumVal = totals[soil] ?: 0.0
                 soilAreas[soil] = if (sumVal > 0.0) "%.2f".format(sumVal) else ""
             }
-            detectedSoilSummaryMsg = "تم التعرف التلقائي على $matchedCount مضلع تربة وتجميع مساحاتها."
+            detectedSoilSummaryMsg = "تم تجميع ($matchedCount) قطع من أصل (${features.size}) وتصنيف تربتها تلقائياً."
         } else {
             detectedSoilSummaryMsg = ""
         }
@@ -397,7 +451,6 @@ fun FullScreenSurveyApp() {
         shapeMode = if (feature.isPolygon) ShapeMode.POLYGON else ShapeMode.LINE
         isEditMode = false
         correctedPts = emptyList()
-        visualSlices = emptyList()
         reportText = ""
         syncInputs()
         val local = SurveyMathEngine.toLocalMeters(feature.points)
@@ -415,32 +468,29 @@ fun FullScreenSurveyApp() {
         visualSlices = emptyList()
     }
 
+    // استيراد تراكمي: يضيف المضلعات الجديدة إلى السلة الموجودة دون مسح المضلعات السابقة
     val kmzLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             val importedList = KmzImporter.importAllFromUri(context, uri)
             if (importedList.isNotEmpty()) {
-                backgroundFeatures.clear()
-                backgroundFeatures.addAll(importedList)
-
-                val soilZonesMatched = aggregateSoilZonesFromFeatures(importedList)
-
-                val primary = importedList
-                    .filter { it.isPolygon }
-                    .maxByOrNull { SurveyMathEngine.calculatePolygonArea(SurveyMathEngine.toLocalMeters(it.points)) }
-                    ?: importedList.first()
-
-                selectFeatureAsActive(primary)
-
-                val toastMsg = if (soilZonesMatched > 0) {
-                    "استُورد ${importedList.size} شكل، وصُنّفت $soilZonesMatched مناطق تربة تلقائياً!"
-                } else {
-                    "تم استيراد ${importedList.size} شكل من المجلد بنجاح"
+                for (newFeat in importedList) {
+                    val alreadyExists = backgroundFeatures.any {
+                        it.name == newFeat.name && it.points.size == newFeat.points.size
+                    }
+                    if (!alreadyExists) {
+                        backgroundFeatures.add(newFeat)
+                    }
                 }
+
+                val soilZonesMatched = aggregateSoilZonesFromFeatures(backgroundFeatures)
+                selectFeatureAsActive(importedList.first())
+
+                val toastMsg = "إجمالي القطع المجمعة الآن: ${backgroundFeatures.size} (صُنّفت $soilZonesMatched مناطق تربة)"
                 Toast.makeText(context, toastMsg, Toast.LENGTH_LONG).show()
 
-                val allGeoPoints = importedList.flatMap { f -> f.points.map { GeoPoint(it.lat, it.lng) } }
+                val allGeoPoints = backgroundFeatures.flatMap { f -> f.points.map { GeoPoint(it.lat, it.lng) } }
                 val mv = mapViewRef
                 if (mv != null) {
                     if (allGeoPoints.size >= 2) {
@@ -531,11 +581,17 @@ fun FullScreenSurveyApp() {
             }
 
             if (activePoints.size >= 2) {
-                val local = SurveyMathEngine.toLocalMeters(activePoints)
-                val infoText = if (shapeMode == ShapeMode.POLYGON && activePoints.size >= 3) {
-                    val area = if (approvedAreaSqM > 0) approvedAreaSqM else SurveyMathEngine.calculatePolygonArea(local)
+                val totalAllArea = backgroundFeatures
+                    .filter { it.isPolygon && it.points.size >= 3 }
+                    .sumOf { SurveyMathEngine.calculatePolygonArea(SurveyMathEngine.toLocalMeters(it.points)) }
+
+                val infoText = if (backgroundFeatures.size > 1) {
+                    "المجمّع (${backgroundFeatures.size} قطع): ${"%.1f".format(totalAllArea)} م²"
+                } else if (shapeMode == ShapeMode.POLYGON && activePoints.size >= 3) {
+                    val area = if (approvedAreaSqM > 0) approvedAreaSqM else SurveyMathEngine.calculatePolygonArea(SurveyMathEngine.toLocalMeters(activePoints))
                     "$activeFeatureName: ${"%.1f".format(area)} م²"
                 } else {
+                    val local = SurveyMathEngine.toLocalMeters(activePoints)
                     var dist = 0.0
                     for (i in 0 until local.size - 1) {
                         dist += hypot(local[i + 1].x - local[i].x, local[i + 1].y - local[i].y)
@@ -543,12 +599,12 @@ fun FullScreenSurveyApp() {
                     "$activeFeatureName: ${"%.2f".format(dist)} م"
                 }
                 Surface(
-                    onClick = { if (backgroundFeatures.size > 1) showFeaturesListSheet = true },
+                    onClick = { if (backgroundFeatures.isNotEmpty()) showFeaturesListSheet = true },
                     shape = RoundedCornerShape(16.dp),
                     color = Color(0xCC1B5E20)
                 ) {
                     Text(
-                        text = if (backgroundFeatures.size > 1) "$infoText ▼" else infoText,
+                        text = if (backgroundFeatures.isNotEmpty()) "$infoText ▼" else infoText,
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
@@ -593,7 +649,14 @@ fun FullScreenSurveyApp() {
                 onDismissRequest = { showCreateMenu = false }
             ) {
                 DropdownMenuItem(
-                    text = { Text("مضلع جديد (مساحة)") },
+                    text = { Text("إضافة ملف KMZ / KML إلى المشروع") },
+                    onClick = {
+                        showCreateMenu = false
+                        kmzLauncher.launch(arrayOf("*/*"))
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("رسم مضلع جديد يدوياً") },
                     onClick = {
                         activePoints.clear()
                         correctedPts = emptyList()
@@ -620,19 +683,26 @@ fun FullScreenSurveyApp() {
                         showCreateMenu = false
                     }
                 )
-                DropdownMenuItem(
-                    text = { Text("استيراد ملف KMZ / KML") },
-                    onClick = {
-                        showCreateMenu = false
-                        kmzLauncher.launch(arrayOf("*/*"))
-                    }
-                )
                 if (backgroundFeatures.isNotEmpty()) {
                     DropdownMenuItem(
-                        text = { Text("قائمة الأشكال المستوردة (${backgroundFeatures.size})") },
+                        text = { Text("القطع المجمّعة في السلة (${backgroundFeatures.size})") },
                         onClick = {
                             showCreateMenu = false
                             showFeaturesListSheet = true
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("بدء مشروع جديد (مسح الكل)", color = Color.Red) },
+                        onClick = {
+                            backgroundFeatures.clear()
+                            activePoints.clear()
+                            visualSlices = emptyList()
+                            correctedPts = emptyList()
+                            SoilType.values().forEach { soilAreas[it] = "" }
+                            detectedSoilSummaryMsg = ""
+                            partitionReport = ""
+                            isEditMode = true
+                            showCreateMenu = false
                         }
                     )
                 }
@@ -718,16 +788,16 @@ fun FullScreenSurveyApp() {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {
-                    Text("الأشكال والخطوط المستوردة (${backgroundFeatures.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text("القطع المجمّعة في المشروع (${backgroundFeatures.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text("ملاحظة: يتم تجميعها وقسمتها كلها كوحدة قرعة واحدة بالترتيب التالي:", fontSize = 12.sp, color = Color.Gray)
                 }
-                items(backgroundFeatures) { feat ->
+                itemsIndexed(backgroundFeatures) { idx, feat ->
                     val local = SurveyMathEngine.toLocalMeters(feat.points)
+                    val detectedSoil = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)?.arabicName ?: "غير محدد"
                     val metric = if (feat.isPolygon && feat.points.size >= 3) {
-                        "${"%.1f".format(SurveyMathEngine.calculatePolygonArea(local))} م²"
+                        "${"%.1f".format(SurveyMathEngine.calculatePolygonArea(local))} م² ($detectedSoil)"
                     } else {
-                        var d = 0.0
-                        for (i in 0 until local.size - 1) d += hypot(local[i + 1].x - local[i].x, local[i + 1].y - local[i].y)
-                        "${"%.2f".format(d)} م"
+                        "خط قياس"
                     }
                     OutlinedButton(
                         onClick = {
@@ -741,7 +811,7 @@ fun FullScreenSurveyApp() {
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("${feat.name} — ($metric)")
+                        Text("${idx + 1}. ${feat.name} — $metric")
                     }
                 }
                 item { Spacer(modifier = Modifier.height(24.dp)) }
@@ -765,17 +835,14 @@ fun FullScreenSurveyApp() {
                         Text(if (isEditMode) "قفل الشكل (إنهاء التحرير)" else "تحرير النقاط (إضافة / سحب / حذف)")
                     }
 
-                    if (isEditMode && activePoints.isNotEmpty()) {
-                        OutlinedButton(
-                            onClick = {
-                                activePoints.removeAt(activePoints.size - 1)
-                                syncInputs()
-                                showShapeActionDialog = false
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("حذف آخر نقطة")
-                        }
+                    OutlinedButton(
+                        onClick = {
+                            showShapeActionDialog = false
+                            kmzLauncher.launch(arrayOf("*/*"))
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("+ استيراد قطعة إضافية للمشروع")
                     }
 
                     OutlinedButton(
@@ -795,7 +862,7 @@ fun FullScreenSurveyApp() {
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("تقسيم التربة ورسم حدود الأنصبة")
+                        Text("تجميع التربة والقرعة ورسم الحدود")
                     }
 
                     if (visualSlices.isNotEmpty()) {
@@ -930,12 +997,7 @@ fun FullScreenSurveyApp() {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {
-                    val totalRef = if (approvedAreaSqM > 0) approvedAreaSqM
-                    else if (activePoints.size >= 3) SurveyMathEngine.calculatePolygonArea(SurveyMathEngine.toLocalMeters(activePoints))
-                    else 0.0
-                    Text("تصنيف التربة الخمسة والقسمة البصرية", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                    Text("المساحة الكلية المرجعية: ${"%.2f".format(totalRef)} م²", color = Color(0xFF1B5E20))
-
+                    Text("تجميع المضلعات وقسمة القرعة العادلة", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                     if (detectedSoilSummaryMsg.isNotEmpty()) {
                         Text(
                             text = detectedSoilSummaryMsg,
@@ -945,21 +1007,26 @@ fun FullScreenSurveyApp() {
                         )
                     }
 
-                    if (backgroundFeatures.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         OutlinedButton(
                             onClick = {
-                                val count = aggregateSoilZonesFromFeatures(backgroundFeatures)
-                                if (count == 0) {
-                                    Toast.makeText(
-                                        context,
-                                        "لم تُطابق أسماء المضلعات أنواع التربة الخمسة",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
+                                showSoilSheet = false
+                                kmzLauncher.launch(arrayOf("*/*"))
                             },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text("إعادة تجميع المساحات من المضلعات المستوردة")
+                            Text("+ إضافة قطعة KMZ", fontSize = 12.sp)
+                        }
+                        if (backgroundFeatures.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = { aggregateSoilZonesFromFeatures(backgroundFeatures) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("إعادة التجميع (${backgroundFeatures.size})", fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -1017,27 +1084,67 @@ fun FullScreenSurveyApp() {
 
                 item {
                     Divider()
-                    Text("اتجاه رسم خطوط القسمة على الخريطة:", fontWeight = FontWeight.Bold)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = (partitionDirection == PartitionDirection.NORTH_TO_SOUTH),
-                            onClick = { partitionDirection = PartitionDirection.NORTH_TO_SOUTH },
-                            label = { Text("شمال ← جنوب", fontSize = 12.sp) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        FilterChip(
-                            selected = (partitionDirection == PartitionDirection.EAST_TO_WEST),
-                            onClick = { partitionDirection = PartitionDirection.EAST_TO_WEST },
-                            label = { Text("شرق ← غرب", fontSize = 12.sp) },
-                            modifier = Modifier.weight(1f)
-                        )
+                    Text("استقامة خطوط الفرز على الأرض:", fontWeight = FontWeight.Bold)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        PartitionDirection.values().forEach { dir ->
+                            FilterChip(
+                                selected = (partitionDirection == dir),
+                                onClick = { partitionDirection = dir },
+                                label = { Text(dir.arabicTitle, fontSize = 12.sp) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
                 }
 
                 item {
+                    // زر تقسيم الأرض إلى 11 سهم قرعة متساوية القيمة للرسم المباشر على الخريطة
+                    OutlinedButton(
+                        onClick = {
+                            val wMap = SoilType.values().associateWith { soil ->
+                                soilWeights[soil]?.toDoubleOrNull() ?: soil.defaultWeight
+                            }
+                            val allPolys = if (backgroundFeatures.any { it.isPolygon && it.points.size >= 3 }) {
+                                backgroundFeatures.filter { it.isPolygon && it.points.size >= 3 }.map { feat ->
+                                    val st = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name) ?: SoilType.CLAY_1
+                                    NamedSoilPolygon(feat.name, st, feat.points)
+                                }
+                            } else if (activePoints.size >= 3) {
+                                listOf(NamedSoilPolygon(activeFeatureName, SoilType.CLAY_1, activePoints.toList()))
+                            } else {
+                                emptyList()
+                            }
+
+                            if (allPolys.isNotEmpty()) {
+                                val elevenLots = (1..11).map { PartnerShare("سهم قرعة رقم $it", 1.0) }
+                                val slices = SoilAndPartitionEngine.generateMultiPolygonVisualSlices(
+                                    polygons = allPolys,
+                                    weights = wMap,
+                                    partners = elevenLots,
+                                    direction = partitionDirection
+                                )
+                                visualSlices = slices
+                                val totalWeighted = slices.sumOf { it.equivalentValueSqM }
+                                val pList = partners.mapNotNull { (name, s) ->
+                                    val sv = s.toDoubleOrNull() ?: 0.0
+                                    if (sv > 0) PartnerShare(name, sv) else null
+                                }
+                                partitionReport = buildString {
+                                    appendLine(SoilAndPartitionEngine.buildLotteryRecommendation(pList, totalWeighted))
+                                    appendLine("— تفاصيل أسهم القرعة الـ 11 المرسومة على الخريطة —")
+                                    slices.forEach { sl ->
+                                        appendLine("• [${sl.polygonTitle}] ${sl.partnerName}: ${"%.2f".format(sl.actualAreaSqM)} م² (عند ${"%.1f".format(sl.cumulativeLeftM)}م / ${"%.1f".format(sl.cumulativeRightM)}م)")
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("🎲 رسم 11 سهم قرعة متساوية القيمة على الخريطة")
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
                     Button(
                         onClick = {
                             val zones = SoilType.values().mapIndexedNotNull { idx, soil ->
@@ -1052,24 +1159,20 @@ fun FullScreenSurveyApp() {
                                 if (sv > 0) PartnerShare(name, sv) else null
                             }
 
-                            val totalEnteredSoil = zones.sumOf { it.areaSqM }
-                            val allocations = SoilAndPartitionEngine.calculatePartitions(zones, wMap, pList)
-
-                            // تجهيز مضلعات التربة الفرعية لحساب التوزيع البصري الموزون
-                            val soilPolys = backgroundFeatures.mapNotNull { feat ->
-                                val sType = if (feat.isPolygon && feat.points.size >= 3) {
-                                    SoilAndPartitionEngine.detectSoilTypeFromName(feat.name)
-                                } else {
-                                    null
+                            val allPolys = if (backgroundFeatures.any { it.isPolygon && it.points.size >= 3 }) {
+                                backgroundFeatures.filter { it.isPolygon && it.points.size >= 3 }.map { feat ->
+                                    val st = SoilAndPartitionEngine.detectSoilTypeFromName(feat.name) ?: SoilType.CLAY_1
+                                    NamedSoilPolygon(feat.name, st, feat.points)
                                 }
-                                if (sType != null) SoilPolygonFeature(sType, feat.points) else null
+                            } else if (activePoints.size >= 3) {
+                                listOf(NamedSoilPolygon(activeFeatureName, SoilType.CLAY_1, activePoints.toList()))
+                            } else {
+                                emptyList()
                             }
 
-                            val boundaryToSlice = if (correctedPts.size >= 3) correctedPts else activePoints.toList()
-                            val slices = if (boundaryToSlice.size >= 3 && pList.isNotEmpty()) {
-                                SoilAndPartitionEngine.generateVisualSlices(
-                                    outerBoundary = boundaryToSlice,
-                                    soilPolygons = soilPolys,
+                            val slices = if (allPolys.isNotEmpty() && pList.isNotEmpty()) {
+                                SoilAndPartitionEngine.generateMultiPolygonVisualSlices(
+                                    polygons = allPolys,
                                     weights = wMap,
                                     partners = pList,
                                     direction = partitionDirection
@@ -1079,27 +1182,28 @@ fun FullScreenSurveyApp() {
                             }
                             visualSlices = slices
 
+                            val totalEnteredSoil = zones.sumOf { it.areaSqM }
+                            val totalWeighted = slices.sumOf { it.equivalentValueSqM }.let {
+                                if (it > 0) it else zones.sumOf { z -> z.areaSqM * (wMap[z.type] ?: z.type.defaultWeight) }
+                            }
+
                             partitionReport = buildString {
-                                appendLine("إجمالي المساحة المصنفة: ${"%.2f".format(totalEnteredSoil)} م²")
-                                appendLine("— توزيع الأنصبة العادلة (${partitionDirection.arabicTitle}) —")
-                                if (slices.isNotEmpty()) {
-                                    slices.forEach { sl ->
-                                        appendLine("• ${sl.partnerName} (${"%.1f".format(sl.sharePercentage)}%):")
-                                        appendLine("   المساحة المرسومة على الخريطة: ${"%.2f".format(sl.actualAreaSqM)} م²")
-                                        appendLine("   القيمة الموزونة المكافئة: ${"%.2f".format(sl.equivalentValueSqM)} وحدة")
-                                    }
-                                } else {
-                                    allocations.forEach { al ->
-                                        appendLine("• ${al.partnerName} (${"%.1f".format(al.sharePercentage)}%):")
-                                        appendLine("   يعادل ${"%.2f".format(al.equivalentAreaInClay1SqM)} م² في طين درجة أولى")
-                                        appendLine("   أو ${"%.2f".format(al.equivalentAreaInMixedSqM)} م² في التربة المختلطة")
+                                appendLine("إجمالي المساحة المجمعة: ${"%.2f".format(totalEnteredSoil)} م²")
+                                appendLine(SoilAndPartitionEngine.buildLotteryRecommendation(pList, totalWeighted))
+                                appendLine("— الحدود المرسومة لكل شريك (${partitionDirection.arabicTitle}) —")
+                                slices.forEachIndexed { idx, sl ->
+                                    appendLine("${idx + 1}. [${sl.polygonTitle}] ${sl.partnerName} (${"%.2f".format(sl.sharePercentage)}%):")
+                                    appendLine("   • المساحة الفعلية: ${"%.2f".format(sl.actualAreaSqM)} م²")
+                                    appendLine("   • عرض الشريحة: حد أول=${"%.2f".format(sl.leftSideLengthM)} م | حد ثانٍ=${"%.2f".format(sl.rightSideLengthM)} م")
+                                    if (sl.dividerStart != null) {
+                                        appendLine("   📍 ضع علامة الفرز من رأس القطعة عند: ${"%.2f".format(sl.cumulativeLeftM)} م (حد 1) و ${"%.2f".format(sl.cumulativeRightM)} م (حد 2)")
                                     }
                                 }
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("احتساب ورسم حدود القسمة على الخريطة")
+                        Text("احتساب ورسم القسمة الكاملة وخطة القرعة")
                     }
                 }
 
