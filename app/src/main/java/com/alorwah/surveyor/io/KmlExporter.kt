@@ -1,77 +1,176 @@
 package com.alorwah.surveyor.io
 
 import android.content.Context
-import android.content.Intent
-import androidx.core.content.FileProvider
+import android.net.Uri
+import android.provider.OpenableColumns
 import com.alorwah.surveyor.engine.LatLngPoint
-import java.io.File
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.util.zip.ZipInputStream
 
-object KmlExporter {
+data class ImportedFeature(
+    val name: String,
+    val points: List<LatLngPoint>,
+    val isPolygon: Boolean
+)
 
-    fun exportAndShareKml(
-        context: Context,
-        title: String,
-        points: List<LatLngPoint>,
-        isPolygon: Boolean,
-        description: String
-    ) {
-        if (points.isEmpty()) return
+object KmzImporter {
 
-        val coordsBuilder = StringBuilder()
-        points.forEach { pt ->
-            coordsBuilder.append("${pt.lng},${pt.lat},0 ")
+    fun importAllFromUri(context: Context, uri: Uri): List<ImportedFeature> {
+        return try {
+            val fileDisplayName = resolveFileNameWithoutExt(context, uri)
+            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return emptyList()
+
+            val kmlBytes = if (rawBytes.size >= 4 &&
+                rawBytes[0] == 0x50.toByte() &&
+                rawBytes[1] == 0x4B.toByte()
+            ) {
+                extractKmlFromKmz(ByteArrayInputStream(rawBytes)) ?: return emptyList()
+            } else {
+                rawBytes
+            }
+
+            val parsed = parseAllPlacemarks(ByteArrayInputStream(kmlBytes))
+            if (parsed.size == 1 && fileDisplayName.isNotBlank()) {
+                val single = parsed.first()
+                val innerLower = single.name.lowercase()
+                val useFileName = innerLower.isBlank() ||
+                        innerLower.contains("untitled") ||
+                        innerLower.contains("بلا عنوان") ||
+                        innerLower.contains("مضلع")
+                if (useFileName) {
+                    return listOf(single.copy(name = fileDisplayName))
+                }
+            }
+            parsed
+        } catch (e: Exception) {
+            emptyList()
         }
-        if (isPolygon && points.size >= 3) {
-            coordsBuilder.append("${points[0].lng},${points[0].lat},0")
+    }
+
+    private fun resolveFileNameWithoutExt(context: Context, uri: Uri): String {
+        var name = ""
+        try {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0 && cursor.moveToFirst()) {
+                    name = cursor.getString(nameIdx) ?: ""
+                }
+            }
+        } catch (_: Exception) {
         }
-
-        val geometryTag = if (isPolygon) {
-            """
-            <Polygon>
-              <outerBoundaryIs>
-                <LinearRing>
-                  <coordinates>${coordsBuilder.toString().trim()}</coordinates>
-                </LinearRing>
-              </outerBoundaryIs>
-            </Polygon>
-            """.trimIndent()
-        } else {
-            """
-            <LineString>
-              <coordinates>${coordsBuilder.toString().trim()}</coordinates>
-            </LineString>
-            """.trimIndent()
+        if (name.isBlank()) {
+            name = uri.lastPathSegment ?: ""
         }
+        return name.substringAfterLast('/').substringBeforeLast('.').trim()
+    }
 
-        val kmlContent = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <kml xmlns="http://www.opengis.net/kml/2.2">
-              <Document>
-                <name>$title</name>
-                <Placemark>
-                  <name>$title</name>
-                  <description><![CDATA[$description]]></description>
-                  $geometryTag
-                </Placemark>
-              </Document>
-            </kml>
-        """.trimIndent()
-
-        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val file = File(exportDir, "${title.replace(" ", "_")}.kml")
-        file.writeText(kmlContent, Charsets.UTF_8)
-
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            file
-        )
-
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/vnd.google-earth.kml+xml"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    private fun extractKmlFromKmz(inputStream: InputStream): ByteArray? {
+        ZipInputStream(inputStream).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory && entry.name.lowercase().endsWith(".kml")) {
+                    return zis.readBytes()
+                }
+                entry = zis.nextEntry
+            }
         }
-        context.startActivity(Intent.createChooser(shareIntent, "تصدير / مشاركة ملف KML"))
+        return null
+    }
+
+    private fun parseAllPlacemarks(kmlStream: InputStream): List<ImportedFeature> {
+        val features = mutableListOf<ImportedFeature>()
+        val factory = XmlPullParserFactory.newInstance()
+        factory.isNamespaceAware = true
+        val parser = factory.newPullParser()
+        parser.setInput(kmlStream, "UTF-8")
+
+        var insidePlacemark = false
+        var currentName = ""
+        var insidePolygon = false
+        var insideLineString = false
+        var counter = 1
+
+        var eventType = parser.eventType
+        while (eventType != XmlPullParser.END_DOCUMENT) {
+            val tagName = parser.name?.lowercase() ?: ""
+            when (eventType) {
+                XmlPullParser.START_TAG -> {
+                    when (tagName) {
+                        "placemark" -> {
+                            insidePlacemark = true
+                            currentName = ""
+                            insidePolygon = false
+                            insideLineString = false
+                        }
+                        "name" -> {
+                            if (insidePlacemark) {
+                                currentName = parser.nextText().trim()
+                            }
+                        }
+                        "polygon" -> {
+                            if (insidePlacemark) insidePolygon = true
+                        }
+                        "linestring" -> {
+                            if (insidePlacemark) insideLineString = true
+                        }
+                        "coordinates" -> {
+                            if (insidePlacemark && (insidePolygon || insideLineString)) {
+                                val rawCoords = parser.nextText().trim()
+                                val pts = parseCoordinateString(rawCoords, isPolygon = insidePolygon)
+                                if (pts.size >= 2) {
+                                    val finalName = currentName.ifEmpty {
+                                        if (insidePolygon) "مضلع $counter" else "خط $counter"
+                                    }
+                                    features.add(
+                                        ImportedFeature(
+                                            name = finalName,
+                                            points = pts,
+                                            isPolygon = insidePolygon
+                                        )
+                                    )
+                                    counter++
+                                }
+                            }
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    when (tagName) {
+                        "placemark" -> insidePlacemark = false
+                        "polygon" -> insidePolygon = false
+                        "linestring" -> insideLineString = false
+                    }
+                }
+            }
+            eventType = parser.next()
+        }
+        return features
+    }
+
+    private fun parseCoordinateString(raw: String, isPolygon: Boolean): List<LatLngPoint> {
+        val result = mutableListOf<LatLngPoint>()
+        val tokens = raw.split(Regex("\\s+")).filter { it.isNotBlank() }
+        for (token in tokens) {
+            val parts = token.split(",")
+            if (parts.size >= 2) {
+                val lng = parts[0].toDoubleOrNull()
+                val lat = parts[1].toDoubleOrNull()
+                if (lat != null && lng != null) {
+                    result.add(LatLngPoint(lat = lat, lng = lng))
+                }
+            }
+        }
+        if (isPolygon && result.size > 3) {
+            val first = result.first()
+            val last = result.last()
+            if (first.lat == last.lat && first.lng == last.lng) {
+                result.removeAt(result.lastIndex)
+            }
+        }
+        return result
     }
 }
