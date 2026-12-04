@@ -2,12 +2,13 @@ package com.alorwah.surveyor.io
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import com.alorwah.surveyor.engine.LatLngPoint
-import org.w3c.dom.Element
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
+import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.util.zip.ZipInputStream
-import javax.xml.parsers.DocumentBuilderFactory
-import kotlin.math.abs
 
 data class ImportedFeature(
     val name: String,
@@ -18,113 +19,158 @@ data class ImportedFeature(
 object KmzImporter {
 
     fun importAllFromUri(context: Context, uri: Uri): List<ImportedFeature> {
-        val inputStream = context.contentResolver.openInputStream(uri) ?: return emptyList()
-        val fileName = uri.lastPathSegment?.lowercase() ?: ""
-
-        return inputStream.use { stream ->
-            if (fileName.endsWith(".kmz") || isZipStream(context, uri)) {
-                parseKmz(stream)
-            } else {
-                parseKml(stream)
-            }
-        }
-    }
-
-    private fun isZipStream(context: Context, uri: Uri): Boolean {
         return try {
-            context.contentResolver.openInputStream(uri)?.use { s ->
-                val header = ByteArray(2)
-                s.read(header) == 2 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()
-            } ?: false
+            val fileDisplayName = resolveFileNameWithoutExt(context, uri)
+            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return emptyList()
+
+            val kmlBytes = if (rawBytes.size >= 4 &&
+                rawBytes[0] == 0x50.toByte() &&
+                rawBytes[1] == 0x4B.toByte()
+            ) {
+                extractKmlFromKmz(ByteArrayInputStream(rawBytes)) ?: return emptyList()
+            } else {
+                rawBytes
+            }
+
+            val parsed = parseAllPlacemarks(ByteArrayInputStream(kmlBytes))
+            if (parsed.size == 1 && fileDisplayName.isNotBlank()) {
+                val single = parsed.first()
+                val innerLower = single.name.lowercase()
+                val useFileName = innerLower.isBlank() ||
+                        innerLower.contains("untitled") ||
+                        innerLower.contains("بلا عنوان") ||
+                        innerLower.contains("مضلع")
+                if (useFileName) {
+                    return listOf(single.copy(name = fileDisplayName))
+                }
+            }
+            parsed
         } catch (e: Exception) {
-            false
+            emptyList()
         }
     }
 
-    private fun parseKmz(inputStream: InputStream): List<ImportedFeature> {
-        val allFeatures = mutableListOf<ImportedFeature>()
+    private fun resolveFileNameWithoutExt(context: Context, uri: Uri): String {
+        var name = ""
+        try {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0 && cursor.moveToFirst()) {
+                    name = cursor.getString(nameIdx) ?: ""
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (name.isBlank()) {
+            name = uri.lastPathSegment ?: ""
+        }
+        return name.substringAfterLast('/').substringBeforeLast('.').trim()
+    }
+
+    private fun extractKmlFromKmz(inputStream: InputStream): ByteArray? {
         ZipInputStream(inputStream).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory && entry.name.lowercase().endsWith(".kml")) {
-                    // منع إغلاق مجرى ZipInputStream عند قراءة كل ملف KML داخلي
-                    val bytes = zis.readBytes()
-                    allFeatures.addAll(parseKml(bytes.inputStream()))
+                    return zis.readBytes()
                 }
                 entry = zis.nextEntry
             }
         }
-        return allFeatures
+        return null
     }
 
-    private fun parseKml(inputStream: InputStream): List<ImportedFeature> {
+    private fun parseAllPlacemarks(kmlStream: InputStream): List<ImportedFeature> {
         val features = mutableListOf<ImportedFeature>()
-        try {
-            val factory = DocumentBuilderFactory.newInstance()
-            val builder = factory.newDocumentBuilder()
-            val doc = builder.parse(inputStream)
-            val placemarks = doc.getElementsByTagName("Placemark")
+        val factory = XmlPullParserFactory.newInstance()
+        factory.isNamespaceAware = true
+        val parser = factory.newPullParser()
+        parser.setInput(kmlStream, "UTF-8")
 
-            for (i in 0 until placemarks.length) {
-                val pm = placemarks.item(i) as? Element ?: continue
-                val nameNode = pm.getElementsByTagName("name").item(0)
-                val featureName = nameNode?.textContent?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: "شكل ${i + 1}"
+        var insidePlacemark = false
+        var currentName = ""
+        var insidePolygon = false
+        var insideLineString = false
+        var counter = 1
 
-                val hasPolygonTag = pm.getElementsByTagName("Polygon").length > 0
-                val coordNodes = pm.getElementsByTagName("coordinates")
-
-                for (c in 0 until coordNodes.length) {
-                    val rawText = coordNodes.item(c).textContent?.trim() ?: continue
-                    val pts = parseCoordinateString(rawText)
-                    if (pts.size >= 2) {
-                        val isPoly = hasPolygonTag || (pts.size >= 3 && isClosedRing(pts))
-                        val cleanedPts = removeClosingDuplicate(pts)
-                        if (cleanedPts.size >= 2) {
-                            features.add(
-                                ImportedFeature(
-                                    name = featureName,
-                                    points = cleanedPts,
-                                    isPolygon = isPoly && cleanedPts.size >= 3
-                                )
-                            )
+        var eventType = parser.eventType
+        while (eventType != XmlPullParser.END_DOCUMENT) {
+            val tagName = parser.name?.lowercase() ?: ""
+            when (eventType) {
+                XmlPullParser.START_TAG -> {
+                    when (tagName) {
+                        "placemark" -> {
+                            insidePlacemark = true
+                            currentName = ""
+                            insidePolygon = false
+                            insideLineString = false
+                        }
+                        "name" -> {
+                            if (insidePlacemark) {
+                                currentName = parser.nextText().trim()
+                            }
+                        }
+                        "polygon" -> {
+                            if (insidePlacemark) insidePolygon = true
+                        }
+                        "linestring" -> {
+                            if (insidePlacemark) insideLineString = true
+                        }
+                        "coordinates" -> {
+                            if (insidePlacemark && (insidePolygon || insideLineString)) {
+                                val rawCoords = parser.nextText().trim()
+                                val pts = parseCoordinateString(rawCoords, isPolygon = insidePolygon)
+                                if (pts.size >= 2) {
+                                    val finalName = currentName.ifEmpty {
+                                        if (insidePolygon) "مضلع $counter" else "خط $counter"
+                                    }
+                                    features.add(
+                                        ImportedFeature(
+                                            name = finalName,
+                                            points = pts,
+                                            isPolygon = insidePolygon
+                                        )
+                                    )
+                                    counter++
+                                }
+                            }
                         }
                     }
                 }
+                XmlPullParser.END_TAG -> {
+                    when (tagName) {
+                        "placemark" -> insidePlacemark = false
+                        "polygon" -> insidePolygon = false
+                        "linestring" -> insideLineString = false
+                    }
+                }
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+            eventType = parser.next()
         }
         return features
     }
 
-    private fun parseCoordinateString(rawText: String): MutableList<LatLngPoint> {
-        val points = mutableListOf<LatLngPoint>()
-        val tokens = rawText.split(Regex("\\s+"))
+    private fun parseCoordinateString(raw: String, isPolygon: Boolean): List<LatLngPoint> {
+        val result = mutableListOf<LatLngPoint>()
+        val tokens = raw.split(Regex("\\s+")).filter { it.isNotBlank() }
         for (token in tokens) {
             val parts = token.split(",")
             if (parts.size >= 2) {
                 val lng = parts[0].toDoubleOrNull()
                 val lat = parts[1].toDoubleOrNull()
                 if (lat != null && lng != null) {
-                    points.add(LatLngPoint(lat, lng))
+                    result.add(LatLngPoint(lat = lat, lng = lng))
                 }
             }
         }
-        return points
-    }
-
-    private fun isClosedRing(points: List<LatLngPoint>): Boolean {
-        if (points.size < 4) return false
-        val first = points.first()
-        val last = points.last()
-        return abs(first.lat - last.lat) < 1e-7 && abs(first.lng - last.lng) < 1e-7
-    }
-
-    private fun removeClosingDuplicate(points: MutableList<LatLngPoint>): List<LatLngPoint> {
-        if (points.size >= 4 && isClosedRing(points)) {
-            points.removeAt(points.size - 1)
+        if (isPolygon && result.size > 3) {
+            val first = result.first()
+            val last = result.last()
+            if (first.lat == last.lat && first.lng == last.lng) {
+                result.removeAt(result.lastIndex)
+            }
         }
-        return points
+        return result
     }
 }
